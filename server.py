@@ -25,9 +25,10 @@ except ModuleNotFoundError:
 
 FASTF1_CACHE_DIR = ROOT / ".fastf1-cache"
 SESSION_CACHE_DIR = ROOT / ".session-cache"
-PROCESSING_VERSION = 1
+PROCESSING_VERSION = 2
 MAX_TRACK_POINTS = 900
 POSITION_BUCKET_MS = 1500
+ACTIVE_DISTANCE_THRESHOLD = 5.0
 
 mimetypes.add_type("application/javascript", ".js")
 
@@ -318,6 +319,20 @@ def build_driver_positions(position_frame: Any) -> list[list[float | int]]:
         .agg({"X": "mean", "Y": "mean", "Z": "mean", "onTrack": "max"})
     )
 
+    delta_x_prev = aggregated["X"].diff()
+    delta_y_prev = aggregated["Y"].diff()
+    delta_z_prev = aggregated["Z"].diff()
+    delta_x_next = aggregated["X"].diff(-1)
+    delta_y_next = aggregated["Y"].diff(-1)
+    delta_z_next = aggregated["Z"].diff(-1)
+
+    movement_prev = (delta_x_prev.pow(2) + delta_y_prev.pow(2) + delta_z_prev.pow(2)).pow(0.5)
+    movement_next = (delta_x_next.pow(2) + delta_y_next.pow(2) + delta_z_next.pow(2)).pow(0.5)
+    aggregated["active"] = (
+        (aggregated["onTrack"] == 1)
+        & (pd.concat([movement_prev.abs(), movement_next.abs()], axis=1).max(axis=1).fillna(0) >= ACTIVE_DISTANCE_THRESHOLD)
+    ).astype("int64")
+
     return [
         [
             round(float(row.bucket) / 1000.0, 3),
@@ -325,6 +340,7 @@ def build_driver_positions(position_frame: Any) -> list[list[float | int]]:
             round(float(row.Y) / 10.0, 3),
             round(float(row.Z) / 10.0, 3),
             int(row.onTrack),
+            int(row.active),
         ]
         for row in aggregated.itertuples()
     ]
@@ -363,6 +379,8 @@ def build_session_payload(year: int, round_number: int, session_name: str) -> di
 
         samples = build_driver_positions(position_frame)
         if not samples:
+            continue
+        if not any(sample[5] == 1 for sample in samples):
             continue
 
         driver_result = session.get_driver(driver_number)

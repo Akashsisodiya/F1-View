@@ -8,6 +8,7 @@ let halo = null;
 let starField = null;
 let trackRoot = null;
 let carsRoot = null;
+let environmentRoot = null;
 let hoverRibbon = null;
 let clock = null;
 let raycaster = null;
@@ -193,6 +194,9 @@ async function initializeScene() {
 
     trackRoot = new THREE.Group();
     scene.add(trackRoot);
+
+    environmentRoot = new THREE.Group();
+    scene.add(environmentRoot);
 
     carsRoot = new THREE.Group();
     scene.add(carsRoot);
@@ -595,7 +599,7 @@ function shiftIsoDate(isoDate, dayOffset) {
 }
 
 function buildTrack(data) {
-  if (!sceneReady || !THREE || !trackRoot || !carsRoot) {
+  if (!sceneReady || !THREE || !trackRoot || !carsRoot || !environmentRoot) {
     elements.overlayPill.textContent = "3D pending";
     elements.overlayText.textContent = "Telemetry loaded. The 3D viewer is still initializing or unavailable.";
     return;
@@ -610,28 +614,26 @@ function buildTrack(data) {
 
   state.trackTransform = createTrackTransform(data.track);
   const transformedTrack = data.track.map((point) => state.trackTransform.toWorld(point));
-  const curve = new THREE.CatmullRomCurve3(transformedTrack, true, "centripetal", 0.6);
-  const sampledTrack = curve.getSpacedPoints(900);
-  sampledTrack.pop();
+  const sampledTrack = resampleTrackLoop(transformedTrack, 720);
   const trackFrames = createTrackFrames(sampledTrack);
 
   const runoff = new THREE.Mesh(
-    createTrackStripGeometry(trackFrames, 3.5, -0.05),
+    createTrackStripGeometry(trackFrames, 3.05, -0.06),
     new THREE.MeshStandardMaterial({
-      color: 0x0f1418,
+      color: 0x11161a,
       roughness: 0.96,
       metalness: 0.05,
       transparent: true,
-      opacity: 0.88,
+      opacity: 0.94,
       side: THREE.DoubleSide
     })
   );
   trackRoot.add(runoff);
 
   const asphalt = new THREE.Mesh(
-    createTrackStripGeometry(trackFrames, 2.7, 0.02),
+    createTrackStripGeometry(trackFrames, 2.22, 0.02),
     new THREE.MeshStandardMaterial({
-      color: 0x262c31,
+      color: 0x2a3035,
       roughness: 0.94,
       metalness: 0.06,
       side: THREE.DoubleSide
@@ -640,13 +642,13 @@ function buildTrack(data) {
   trackRoot.add(asphalt);
 
   const sheen = new THREE.Mesh(
-    createTrackStripGeometry(trackFrames, 2.34, 0.028),
+    createTrackStripGeometry(trackFrames, 1.96, 0.026),
     new THREE.MeshStandardMaterial({
-      color: 0x343c42,
+      color: 0x3a4248,
       roughness: 0.72,
       metalness: 0.12,
       transparent: true,
-      opacity: 0.44,
+      opacity: 0.3,
       side: THREE.DoubleSide
     })
   );
@@ -657,8 +659,8 @@ function buildTrack(data) {
     transparent: true,
     opacity: 0.96
   });
-  trackRoot.add(new THREE.LineLoop(createOffsetLineGeometry(trackFrames, 1.26, 0.05), laneLineMaterial));
-  trackRoot.add(new THREE.LineLoop(createOffsetLineGeometry(trackFrames, -1.26, 0.05), laneLineMaterial));
+  trackRoot.add(new THREE.LineLoop(createOffsetLineGeometry(trackFrames, 1.02, 0.05), laneLineMaterial));
+  trackRoot.add(new THREE.LineLoop(createOffsetLineGeometry(trackFrames, -1.02, 0.05), laneLineMaterial));
 
   const centerLine = new THREE.LineLoop(
     createOffsetLineGeometry(trackFrames, 0, 0.055),
@@ -673,31 +675,14 @@ function buildTrack(data) {
   centerLine.computeLineDistances();
   trackRoot.add(centerLine);
 
-  const curbGlow = new THREE.LineLoop(
-    createOffsetLineGeometry(trackFrames, 1.38, 0.04),
-    new THREE.LineBasicMaterial({
-      color: 0xff6a13,
-      transparent: true,
-      opacity: 0.32
-    })
-  );
-  trackRoot.add(curbGlow);
-
-  const curbGlowMirror = new THREE.LineLoop(
-    createOffsetLineGeometry(trackFrames, -1.38, 0.04),
-    new THREE.LineBasicMaterial({
-      color: 0xff6a13,
-      transparent: true,
-      opacity: 0.32
-    })
-  );
-  trackRoot.add(curbGlowMirror);
+  createCurbSegments(trackFrames).forEach((mesh) => trackRoot.add(mesh));
+  createTrackEnvironment(trackFrames, state.trackTransform.bounds).forEach((node) => environmentRoot.add(node));
 
   hoverRibbon = createHoverRibbonSprite();
   hoverRibbon.visible = false;
   carsRoot.add(hoverRibbon);
 
-  const carGeometry = new THREE.SphereGeometry(0.34, 18, 18);
+  const carGeometry = new THREE.SphereGeometry(0.3, 18, 18);
   const glowGeometry = new THREE.SphereGeometry(0.72, 16, 16);
   const coreGeometry = new THREE.SphereGeometry(0.12, 12, 12);
 
@@ -760,11 +745,12 @@ function clearTrack() {
   state.hoveredDriverNumber = null;
   hoverRibbon = null;
 
-  if (!trackRoot || !carsRoot) {
+  if (!trackRoot || !carsRoot || !environmentRoot) {
     return;
   }
 
   disposeChildren(trackRoot);
+  disposeChildren(environmentRoot);
   disposeChildren(carsRoot);
 }
 
@@ -834,6 +820,43 @@ function createTrackTransform(trackPoints) {
   };
 }
 
+function resampleTrackLoop(points, sampleCount) {
+  const loopPoints = [...points, points[0]];
+  const segmentLengths = [];
+  const cumulative = [0];
+  let totalLength = 0;
+
+  for (let index = 0; index < loopPoints.length - 1; index += 1) {
+    const length = loopPoints[index].distanceTo(loopPoints[index + 1]);
+    segmentLengths.push(length);
+    totalLength += length;
+    cumulative.push(totalLength);
+  }
+
+  if (totalLength === 0) {
+    return points.map((point) => point.clone());
+  }
+
+  const sampled = [];
+  for (let index = 0; index < sampleCount; index += 1) {
+    const targetDistance = (index / sampleCount) * totalLength;
+    let segmentIndex = 0;
+
+    while (segmentIndex < segmentLengths.length - 1 && cumulative[segmentIndex + 1] < targetDistance) {
+      segmentIndex += 1;
+    }
+
+    const segmentStart = loopPoints[segmentIndex];
+    const segmentEnd = loopPoints[segmentIndex + 1];
+    const segmentLength = segmentLengths[segmentIndex] || 1;
+    const segmentOffset = targetDistance - cumulative[segmentIndex];
+    const alpha = clampValue(segmentOffset / segmentLength, 0, 1);
+    sampled.push(segmentStart.clone().lerp(segmentEnd, alpha));
+  }
+
+  return sampled;
+}
+
 function createTrackFrames(points) {
   const up = new THREE.Vector3(0, 1, 0);
   let previousLateral = new THREE.Vector3(1, 0, 0);
@@ -859,7 +882,8 @@ function createTrackFrames(points) {
 
     return {
       center: point.clone(),
-      lateral
+      lateral,
+      tangent
     };
   });
 }
@@ -904,6 +928,192 @@ function createOffsetLineGeometry(trackFrames, offset, elevation = 0) {
   });
 
   return new THREE.BufferGeometry().setFromPoints(points);
+}
+
+function createCurbSegments(trackFrames) {
+  const leftSegments = [];
+  const rightSegments = [];
+  const redMaterial = new THREE.MeshBasicMaterial({
+    color: 0xdf4938,
+    transparent: true,
+    opacity: 0.98,
+    side: THREE.DoubleSide
+  });
+  const whiteMaterial = new THREE.MeshBasicMaterial({
+    color: 0xf3eee5,
+    transparent: true,
+    opacity: 0.98,
+    side: THREE.DoubleSide
+  });
+
+  const segmentWidth = 0.22;
+  const offset = 1.17;
+  const y = 0.045;
+
+  for (let index = 0; index < trackFrames.length; index += 5) {
+    const frames = [];
+    for (let inner = 0; inner < 6; inner += 1) {
+      frames.push(trackFrames[(index + inner) % trackFrames.length]);
+    }
+
+    if (frames.length < 4) {
+      continue;
+    }
+
+    const material = Math.floor(index / 5) % 2 === 0 ? redMaterial : whiteMaterial;
+    leftSegments.push(new THREE.Mesh(createTrackStripGeometry(offsetFrames(frames, offset), segmentWidth, y), material));
+    rightSegments.push(new THREE.Mesh(createTrackStripGeometry(offsetFrames(frames, -offset), segmentWidth, y), material));
+  }
+
+  return [...leftSegments, ...rightSegments];
+}
+
+function offsetFrames(trackFrames, offset) {
+  return trackFrames.map((frame) => ({
+    center: frame.center.clone().addScaledVector(frame.lateral, offset),
+    lateral: frame.lateral.clone(),
+    tangent: frame.tangent.clone()
+  }));
+}
+
+function createTrackEnvironment(trackFrames, bounds) {
+  const nodes = [];
+  const treeNodes = createTreeRows(trackFrames, bounds);
+  const buildingNodes = createPitBuildings(trackFrames, bounds);
+  nodes.push(...treeNodes, ...buildingNodes);
+  return nodes;
+}
+
+function createTreeRows(trackFrames, bounds) {
+  const nodes = [];
+  const trunkGeometry = new THREE.CylinderGeometry(0.06, 0.08, 0.42, 6);
+  const foliageGeometry = new THREE.ConeGeometry(0.28, 0.72, 8);
+  const trunkMaterial = new THREE.MeshStandardMaterial({
+    color: 0x6c4b2d,
+    roughness: 1
+  });
+  const foliageMaterial = new THREE.MeshStandardMaterial({
+    color: 0x284f2e,
+    roughness: 0.92
+  });
+
+  const stride = Math.max(8, Math.floor(trackFrames.length / 70));
+  for (let index = 0; index < trackFrames.length; index += stride) {
+    const frame = trackFrames[index];
+    const direction = index % (stride * 2) === 0 ? 1 : -1;
+    const base = frame.center
+      .clone()
+      .addScaledVector(frame.lateral, direction * (3.8 + (index % 3) * 0.45))
+      .addScaledVector(frame.tangent, (index % 5) * 0.12 - 0.24);
+
+    if (Math.abs(base.x) > bounds.width * 0.72 || Math.abs(base.z) > bounds.depth * 0.72) {
+      continue;
+    }
+
+    const tree = new THREE.Group();
+    const trunk = new THREE.Mesh(trunkGeometry, trunkMaterial);
+    trunk.position.copy(base);
+    trunk.position.y = -1.98;
+
+    const foliage = new THREE.Mesh(foliageGeometry, foliageMaterial);
+    foliage.position.copy(base);
+    foliage.position.y = -1.4;
+    foliage.rotation.y = (index % 7) * 0.3;
+
+    tree.add(trunk, foliage);
+    nodes.push(tree);
+  }
+
+  return nodes;
+}
+
+function createPitBuildings(trackFrames, bounds) {
+  const nodes = [];
+  const straightIndex = findLongestStraightIndex(trackFrames);
+  const frame = trackFrames[straightIndex];
+  const side = 1;
+  const base = frame.center
+    .clone()
+    .addScaledVector(frame.lateral, side * 4.3)
+    .addScaledVector(frame.tangent, -2.5);
+
+  const buildingMaterial = new THREE.MeshStandardMaterial({
+    color: 0xd4d0c8,
+    roughness: 0.84,
+    metalness: 0.08
+  });
+  const roofMaterial = new THREE.MeshStandardMaterial({
+    color: 0x4b5258,
+    roughness: 0.58,
+    metalness: 0.18
+  });
+  const glassMaterial = new THREE.MeshStandardMaterial({
+    color: 0x7aa7bf,
+    transparent: true,
+    opacity: 0.7,
+    roughness: 0.18,
+    metalness: 0.22
+  });
+
+  const building = new THREE.Group();
+  const shell = new THREE.Mesh(new THREE.BoxGeometry(8.4, 1.3, 1.7), buildingMaterial);
+  shell.position.copy(base);
+  shell.position.y = -1.8;
+  alignObjectToTrack(shell, frame);
+
+  const roof = new THREE.Mesh(new THREE.BoxGeometry(8.8, 0.18, 1.9), roofMaterial);
+  roof.position.copy(base);
+  roof.position.y = -1.05;
+  alignObjectToTrack(roof, frame);
+
+  const glass = new THREE.Mesh(new THREE.BoxGeometry(7.8, 0.48, 0.12), glassMaterial);
+  glass.position.copy(base.clone().addScaledVector(frame.lateral, -0.92 * side));
+  glass.position.y = -1.72;
+  alignObjectToTrack(glass, frame);
+
+  const tower = new THREE.Mesh(new THREE.BoxGeometry(0.9, 2.8, 0.9), roofMaterial);
+  tower.position.copy(base.clone().addScaledVector(frame.tangent, 3.8).addScaledVector(frame.lateral, 0.5));
+  tower.position.y = -1.1;
+  alignObjectToTrack(tower, frame);
+
+  const gantry = new THREE.Mesh(
+    new THREE.BoxGeometry(0.18, 0.18, Math.min(bounds.width * 0.22, 4.8)),
+    new THREE.MeshStandardMaterial({
+      color: 0xced7de,
+      roughness: 0.4,
+      metalness: 0.36
+    })
+  );
+  gantry.position.copy(frame.center.clone().addScaledVector(frame.tangent, 0.6));
+  gantry.position.y = -0.72;
+  gantry.rotation.y = Math.atan2(frame.tangent.x, frame.tangent.z);
+  gantry.rotation.x = Math.PI / 2;
+
+  building.add(shell, roof, glass, tower, gantry);
+  nodes.push(building);
+  return nodes;
+}
+
+function alignObjectToTrack(object, frame) {
+  object.rotation.y = Math.atan2(frame.tangent.x, frame.tangent.z);
+}
+
+function findLongestStraightIndex(trackFrames) {
+  let bestIndex = 0;
+  let bestScore = -Infinity;
+
+  for (let index = 0; index < trackFrames.length; index += 1) {
+    const previous = trackFrames[(index - 6 + trackFrames.length) % trackFrames.length].tangent;
+    const current = trackFrames[index].tangent;
+    const next = trackFrames[(index + 6) % trackFrames.length].tangent;
+    const score = previous.dot(current) + current.dot(next);
+    if (score > bestScore) {
+      bestScore = score;
+      bestIndex = index;
+    }
+  }
+
+  return bestIndex;
 }
 
 function positionCameraForTrack(bounds) {
