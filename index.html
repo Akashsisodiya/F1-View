@@ -67,12 +67,12 @@
         </section>
 
         <section class="panel driver-panel">
-          <p class="eyebrow">Selected car</p>
+          <p class="eyebrow">Pinned car</p>
           <div class="driver-chip">
             <span id="driver-color" class="driver-color"></span>
             <div>
-              <h2 id="driver-title">No car selected</h2>
-              <p id="driver-subtitle">Click a moving dot in the 3D view to pin a driver.</p>
+              <h2 id="driver-title">No car pinned</h2>
+              <p id="driver-subtitle">Click a moving dot in the 3D view to pin live telemetry.</p>
             </div>
           </div>
 
@@ -94,6 +94,32 @@
               <dd id="driver-clock">00:00</dd>
             </div>
           </dl>
+
+          <div class="telemetry-shell">
+            <div class="telemetry-heading">
+              <p class="fact-label">Live telemetry</p>
+              <p class="telemetry-copy">Pinned car values follow the current playback time.</p>
+            </div>
+
+            <dl class="driver-telemetry">
+              <div class="telemetry-card">
+                <dt>Speed</dt>
+                <dd id="driver-speed">-</dd>
+              </div>
+              <div class="telemetry-card">
+                <dt>RPM</dt>
+                <dd id="driver-rpm">-</dd>
+              </div>
+              <div class="telemetry-card">
+                <dt>Accel</dt>
+                <dd id="driver-throttle">-</dd>
+              </div>
+              <div class="telemetry-card">
+                <dt>Brake</dt>
+                <dd id="driver-brake">-</dd>
+              </div>
+            </dl>
+          </div>
         </section>
       </aside>
 

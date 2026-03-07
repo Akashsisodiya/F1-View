@@ -25,7 +25,7 @@ except ModuleNotFoundError:
 
 FASTF1_CACHE_DIR = ROOT / ".fastf1-cache"
 SESSION_CACHE_DIR = ROOT / ".session-cache"
-PROCESSING_VERSION = 2
+PROCESSING_VERSION = 3
 MAX_TRACK_POINTS = 900
 POSITION_BUCKET_MS = 1500
 ACTIVE_DISTANCE_THRESHOLD = 5.0
@@ -346,6 +346,57 @@ def build_driver_positions(position_frame: Any) -> list[list[float | int]]:
     ]
 
 
+def build_driver_telemetry(car_frame: Any) -> list[list[float | int]]:
+    available_columns = [
+        column
+        for column in ["SessionTime", "Speed", "RPM", "Throttle", "Brake"]
+        if column in car_frame.columns
+    ]
+    if "SessionTime" not in available_columns:
+        return []
+
+    frame = car_frame.loc[:, available_columns].dropna(subset=["SessionTime"]).copy()
+
+    if frame.empty:
+        return []
+
+    frame["bucket"] = (
+        (frame["SessionTime"].dt.total_seconds() * 1000).round().astype("int64") // POSITION_BUCKET_MS
+    ) * POSITION_BUCKET_MS
+
+    for column in ["Speed", "RPM", "Throttle"]:
+        if column not in frame.columns:
+            frame[column] = 0
+
+    if "Brake" in frame.columns:
+        frame["Brake"] = frame["Brake"].fillna(False).astype("int64") * 100
+    else:
+        frame["Brake"] = 0
+
+    aggregated = (
+        frame.groupby("bucket", sort=True, as_index=False)
+        .agg(
+            {
+                "Speed": "mean",
+                "RPM": "mean",
+                "Throttle": "mean",
+                "Brake": "max",
+            }
+        )
+    )
+
+    return [
+        [
+            round(float(row.bucket) / 1000.0, 3),
+            int(round(float(row.Speed))),
+            int(round(float(row.RPM))),
+            int(round(float(row.Throttle))),
+            int(round(float(row.Brake))),
+        ]
+        for row in aggregated.itertuples()
+    ]
+
+
 def build_session_payload(year: int, round_number: int, session_name: str) -> dict[str, Any]:
     if not fastf1 or pd is None:
         raise RuntimeError("FastF1 is not installed. Install requirements first.")
@@ -366,6 +417,7 @@ def build_session_payload(year: int, round_number: int, session_name: str) -> di
     try:
         driver_numbers = list(session.drivers)
         position_data = session.pos_data
+        car_data = session.car_data
     except Exception as exc:
         raise ValueError("FastF1 has not published usable position telemetry for this session yet.") from exc
 
@@ -383,6 +435,9 @@ def build_session_payload(year: int, round_number: int, session_name: str) -> di
         if not any(sample[5] == 1 for sample in samples):
             continue
 
+        telemetry_frame = car_data.get(driver_number)
+        telemetry = build_driver_telemetry(telemetry_frame) if telemetry_frame is not None and not telemetry_frame.empty else []
+
         driver_result = session.get_driver(driver_number)
         color = color_for_driver(driver_result, session)
         full_name = str(driver_result.get("FullName") or driver_result.get("BroadcastName") or driver_result.get("Abbreviation") or driver_number)
@@ -396,6 +451,7 @@ def build_session_payload(year: int, round_number: int, session_name: str) -> di
                 "team": str(driver_result.get("TeamName") or "Unknown"),
                 "color": color,
                 "positions": samples,
+                "telemetry": telemetry,
             }
         )
 

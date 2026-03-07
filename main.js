@@ -34,6 +34,10 @@ const elements = {
   driverNumber: document.querySelector("#driver-number"),
   driverState: document.querySelector("#driver-state"),
   driverClock: document.querySelector("#driver-clock"),
+  driverSpeed: document.querySelector("#driver-speed"),
+  driverRpm: document.querySelector("#driver-rpm"),
+  driverThrottle: document.querySelector("#driver-throttle"),
+  driverBrake: document.querySelector("#driver-brake"),
   stageTitle: document.querySelector("#stage-title"),
   playToggle: document.querySelector("#play-toggle"),
   speedSelect: document.querySelector("#speed-select"),
@@ -57,13 +61,17 @@ const state = {
   isPlaying: false,
   isScrubbing: false,
   hoveredDriverNumber: null,
+  pinnedDriverNumber: null,
   trackTransform: null,
   selectableMeshes: [],
-  pointerInsideScene: false
+  pointerInsideScene: false,
+  pointerDown: null
 };
 
 const RECENT_FALLBACK_LIMIT = 18;
 
+elements.canvas.addEventListener("pointerdown", onScenePointerDown);
+elements.canvas.addEventListener("pointerup", onScenePointerUp);
 elements.canvas.addEventListener("pointermove", onScenePointerMove);
 elements.canvas.addEventListener("pointerleave", onScenePointerLeave);
 elements.loadDayButton.addEventListener("click", () => {
@@ -430,7 +438,7 @@ async function loadSession(sessionIndex, { silentError = false } = {}) {
     elements.timeline.disabled = false;
     if (sceneReady) {
       elements.overlayPill.textContent = `${payload.eventName} • ${payload.sessionName}`;
-      elements.overlayText.textContent = "Drag to orbit, scroll to zoom, and hover over a dot to inspect a car.";
+      elements.overlayText.textContent = "Drag to orbit, scroll to zoom, hover for the ribbon, and click a dot to pin telemetry.";
     } else {
       elements.overlayPill.textContent = "Telemetry loaded";
       elements.overlayText.textContent =
@@ -438,7 +446,9 @@ async function loadSession(sessionIndex, { silentError = false } = {}) {
     }
     elements.stageTitle.textContent = `${payload.sessionName} track playback`;
 
-    clearHoveredDriver();
+    state.hoveredDriverNumber = null;
+    state.pinnedDriverNumber = null;
+    resetDriverPanel();
     setStatus(`Telemetry loaded for ${payload.eventName} ${payload.sessionName}.`, "success");
     return { ok: true, payload };
   } catch (error) {
@@ -460,6 +470,7 @@ function clearSessionState() {
   state.playbackTime = 0;
   state.isPlaying = false;
   state.hoveredDriverNumber = null;
+  state.pinnedDriverNumber = null;
   clearTrack();
   resetFactCards();
   resetDriverPanel();
@@ -484,12 +495,16 @@ function resetFactCards() {
 function resetDriverPanel() {
   elements.driverColor.style.background = "linear-gradient(180deg, #ff6a13, rgba(255, 255, 255, 0.2))";
   elements.driverColor.style.boxShadow = "0 0 18px rgba(255, 106, 19, 0.34)";
-  elements.driverTitle.textContent = "Hover a car";
-  elements.driverSubtitle.textContent = "Move over a team-colored dot to see the ribbon and car details.";
+  elements.driverTitle.textContent = "No car pinned";
+  elements.driverSubtitle.textContent = "Click a moving dot to pin telemetry. Hover any dot to see the ribbon above it.";
   elements.driverTeam.textContent = "-";
   elements.driverNumber.textContent = "-";
   elements.driverState.textContent = "-";
   elements.driverClock.textContent = formatClock(state.playbackTime);
+  elements.driverSpeed.textContent = "-";
+  elements.driverRpm.textContent = "-";
+  elements.driverThrottle.textContent = "-";
+  elements.driverBrake.textContent = "-";
 }
 
 function updateSessionCards(data) {
@@ -743,6 +758,8 @@ function clearTrack() {
   state.selectableMeshes = [];
   state.trackTransform = null;
   state.hoveredDriverNumber = null;
+  state.pinnedDriverNumber = null;
+  state.pointerDown = null;
   hoverRibbon = null;
 
   if (!trackRoot || !carsRoot || !environmentRoot) {
@@ -1095,7 +1112,7 @@ function createPitBuildings(trackFrames, bounds) {
 }
 
 function alignObjectToTrack(object, frame) {
-  object.rotation.y = Math.atan2(frame.tangent.x, frame.tangent.z);
+  object.rotation.y = Math.atan2(frame.tangent.z, frame.tangent.x);
 }
 
 function findLongestStraightIndex(trackFrames) {
@@ -1134,11 +1151,22 @@ function renderCars() {
   }
 
   let hoveredState = null;
+  let pinnedState = null;
 
   state.driverVisuals.forEach((visual, driverNumber) => {
+    const isPinned = state.pinnedDriverNumber === driverNumber;
+    const telemetry = sampleTelemetry(visual.driver.telemetry, state.playbackTime);
     const snapshot = sampleDriver(visual.driver.positions, state.playbackTime);
     if (!snapshot) {
       visual.group.visible = false;
+      if (isPinned) {
+        pinnedState = {
+          driver: visual.driver,
+          snapshot: null,
+          telemetry,
+          position: null
+        };
+      }
       return;
     }
 
@@ -1146,21 +1174,32 @@ function renderCars() {
     visual.group.position.copy(state.trackTransform.toWorld(snapshot.point));
 
     const isHovered = state.hoveredDriverNumber === driverNumber;
-    visual.group.scale.setScalar(isHovered ? 1.22 : 1);
-    visual.glow.material.opacity = isHovered ? 0.36 : 0.2;
-    visual.core.material.opacity = isHovered ? 1 : 0.94;
+    visual.group.scale.setScalar(isHovered ? 1.24 : isPinned ? 1.14 : 1);
+    visual.glow.material.opacity = isHovered ? 0.42 : isPinned ? 0.3 : 0.2;
+    visual.core.material.opacity = isHovered || isPinned ? 1 : 0.94;
+    visual.car.material.emissiveIntensity = isHovered ? 1.4 : isPinned ? 1.18 : 1.05;
 
     if (isHovered) {
       hoveredState = {
         driver: visual.driver,
         snapshot,
+        telemetry,
+        position: visual.group.position
+      };
+    }
+
+    if (isPinned) {
+      pinnedState = {
+        driver: visual.driver,
+        snapshot,
+        telemetry,
         position: visual.group.position
       };
     }
   });
 
   updateTimelineUi();
-  updateHoveredDriverCard(hoveredState);
+  updatePinnedDriverCard(pinnedState);
   updateHoverRibbon(hoveredState);
 }
 
@@ -1170,11 +1209,11 @@ function sampleDriver(samples, currentTime) {
   }
 
   if (samples.length === 1) {
-    return samples[0][4] === 1 ? { point: samples[0].slice(1, 4), onTrack: true } : null;
+    return samples[0][5] === 1 ? { point: samples[0].slice(1, 4), onTrack: true, active: true } : null;
   }
 
   if (currentTime <= samples[0][0]) {
-    return samples[0][4] === 1 ? { point: samples[0].slice(1, 4), onTrack: true } : null;
+    return samples[0][5] === 1 ? { point: samples[0].slice(1, 4), onTrack: true, active: true } : null;
   }
 
   let low = 0;
@@ -1185,7 +1224,7 @@ function sampleDriver(samples, currentTime) {
     const middleTime = samples[middle][0];
 
     if (middleTime === currentTime) {
-      return samples[middle][4] === 1 ? { point: samples[middle].slice(1, 4), onTrack: true } : null;
+      return samples[middle][5] === 1 ? { point: samples[middle].slice(1, 4), onTrack: true, active: true } : null;
     }
 
     if (middleTime < currentTime) {
@@ -1204,7 +1243,7 @@ function sampleDriver(samples, currentTime) {
     return null;
   }
 
-  if (previous[4] !== 1 || next[4] !== 1) {
+  if (previous[4] !== 1 || next[4] !== 1 || previous[5] !== 1 || next[5] !== 1) {
     return null;
   }
 
@@ -1220,7 +1259,8 @@ function sampleDriver(samples, currentTime) {
       lerpValue(previous[2], next[2], alpha),
       lerpValue(previous[3], next[3], alpha)
     ],
-    onTrack: true
+    onTrack: true,
+    active: true
   };
 }
 
@@ -1229,50 +1269,95 @@ function setHoveredDriver(driverNumber) {
   renderCars();
 }
 
-function clearHoveredDriver() {
+function clearHoveredDriver({ rerender = true } = {}) {
   state.hoveredDriverNumber = null;
   elements.canvas.style.cursor = "default";
   updateHoverRibbon(null);
-  resetDriverPanel();
+  if (rerender) {
+    renderCars();
+  }
+}
+
+function setPinnedDriver(driverNumber) {
+  state.pinnedDriverNumber = driverNumber;
   renderCars();
 }
 
-function updateHoveredDriverCard(hoveredState) {
-  if (!state.data || !hoveredState?.driver) {
+function clearPinnedDriver({ rerender = true } = {}) {
+  state.pinnedDriverNumber = null;
+  resetDriverPanel();
+  if (rerender) {
+    renderCars();
+  }
+}
+
+function updatePinnedDriverCard(pinnedState) {
+  if (!state.data || !pinnedState?.driver) {
     elements.driverClock.textContent = formatClock(state.playbackTime);
     return;
   }
 
-  const { driver, snapshot } = hoveredState;
+  const { driver, snapshot, telemetry } = pinnedState;
 
-  elements.driverTitle.textContent = driver.abbreviation;
-  elements.driverSubtitle.textContent = `${driver.team} · team color`;
+  elements.driverTitle.textContent = `${driver.abbreviation} #${driver.number}`;
+  elements.driverSubtitle.textContent = `${driver.name} · ${driver.team}`;
   elements.driverTeam.textContent = driver.team;
   elements.driverNumber.textContent = `#${driver.number}`;
-  elements.driverState.textContent = snapshot?.onTrack ? "On track" : "No live sample";
+  elements.driverState.textContent = snapshot?.active ? "Racing" : "No live sample";
   elements.driverClock.textContent = formatClock(state.playbackTime);
+  elements.driverSpeed.textContent = formatSpeed(telemetry?.speed);
+  elements.driverRpm.textContent = formatRpm(telemetry?.rpm);
+  elements.driverThrottle.textContent = formatPercent(telemetry?.throttle);
+  elements.driverBrake.textContent = formatPercent(telemetry?.brake);
   elements.driverColor.style.background = `linear-gradient(180deg, ${driver.color}, rgba(255, 255, 255, 0.18))`;
   elements.driverColor.style.boxShadow = `0 0 18px ${hexToRgba(driver.color, 0.45)}`;
 }
 
+function onScenePointerDown(event) {
+  state.pointerDown = {
+    x: event.clientX,
+    y: event.clientY
+  };
+}
+
+function onScenePointerUp(event) {
+  if (!state.pointerDown) {
+    return;
+  }
+
+  const distance = Math.hypot(event.clientX - state.pointerDown.x, event.clientY - state.pointerDown.y);
+  state.pointerDown = null;
+
+  if (distance > 6) {
+    return;
+  }
+
+  const driverNumber = pickDriverNumber(event.clientX, event.clientY);
+  if (!driverNumber) {
+    clearPinnedDriver();
+    return;
+  }
+
+  if (state.pinnedDriverNumber === driverNumber) {
+    clearPinnedDriver();
+    return;
+  }
+
+  setPinnedDriver(driverNumber);
+}
+
 function onScenePointerMove(event) {
-  if (!sceneReady || !raycaster || !camera || !pointer || state.selectableMeshes.length === 0) {
-    return;
-  }
-
-  const rect = elements.canvas.getBoundingClientRect();
   state.pointerInsideScene = true;
-  pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
-  pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
-
-  raycaster.setFromCamera(pointer, camera);
-  const hits = raycaster.intersectObjects(state.selectableMeshes, false);
-  if (hits.length === 0) {
-    clearHoveredDriver();
+  const driverNumber = pickDriverNumber(event.clientX, event.clientY);
+  if (!driverNumber) {
+    if (state.hoveredDriverNumber !== null) {
+      clearHoveredDriver();
+    } else {
+      elements.canvas.style.cursor = "default";
+    }
     return;
   }
 
-  const driverNumber = hits[0].object.userData.driverNumber;
   elements.canvas.style.cursor = "pointer";
   if (state.hoveredDriverNumber !== driverNumber) {
     setHoveredDriver(driverNumber);
@@ -1281,7 +1366,26 @@ function onScenePointerMove(event) {
 
 function onScenePointerLeave() {
   state.pointerInsideScene = false;
+  state.pointerDown = null;
   clearHoveredDriver();
+}
+
+function pickDriverNumber(clientX, clientY) {
+  if (!sceneReady || !raycaster || !camera || !pointer || state.selectableMeshes.length === 0) {
+    return null;
+  }
+
+  const rect = elements.canvas.getBoundingClientRect();
+  pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+  pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+
+  raycaster.setFromCamera(pointer, camera);
+  const hits = raycaster.intersectObjects(state.selectableMeshes, false);
+  if (hits.length === 0) {
+    return null;
+  }
+
+  return hits[0].object.userData.driverNumber ?? null;
 }
 
 function animate() {
@@ -1361,23 +1465,33 @@ function updateHoverRibbon(hoveredState) {
     return;
   }
 
-  const { driver, snapshot, position } = hoveredState;
-  const status = snapshot?.onTrack ? "ON TRACK" : "NO SAMPLE";
+  const { driver, snapshot, telemetry, position } = hoveredState;
+  const status = snapshot?.active ? "RACING" : "NO SAMPLE";
   const clockLabel = formatClock(state.playbackTime);
-  const cacheKey = `${driver.number}|${driver.abbreviation}|${driver.team}|${status}|${clockLabel}`;
+  const cacheKey = [
+    driver.number,
+    driver.abbreviation,
+    driver.team,
+    status,
+    clockLabel,
+    telemetry?.speed ?? "",
+    telemetry?.rpm ?? "",
+    telemetry?.throttle ?? "",
+    telemetry?.brake ?? ""
+  ].join("|");
 
   if (hoverRibbon.userData.lastKey !== cacheKey) {
-    drawHoverRibbon(hoverRibbon.userData.ctx, driver, status, clockLabel);
+    drawHoverRibbon(hoverRibbon.userData.ctx, driver, status, clockLabel, telemetry);
     hoverRibbon.userData.texture.needsUpdate = true;
     hoverRibbon.userData.lastKey = cacheKey;
   }
 
   hoverRibbon.visible = true;
   hoverRibbon.position.copy(position);
-  hoverRibbon.position.y += 2.0;
+  hoverRibbon.position.y += 2.1;
 }
 
-function drawHoverRibbon(ctx, driver, status, clockLabel) {
+function drawHoverRibbon(ctx, driver, status, clockLabel, telemetry) {
   const width = 420;
   const height = 140;
   ctx.clearRect(0, 0, width, height);
@@ -1387,7 +1501,7 @@ function drawHoverRibbon(ctx, driver, status, clockLabel) {
   ctx.fillStyle = "rgba(8, 11, 15, 0.92)";
   ctx.strokeStyle = hexToRgba(driver.color, 0.95);
   ctx.lineWidth = 3;
-  roundRect(ctx, 10, 10, width - 20, 98, 28);
+  roundRect(ctx, 10, 10, width - 20, 110, 28);
   ctx.fill();
   ctx.stroke();
   ctx.shadowBlur = 0;
@@ -1415,10 +1529,21 @@ function drawHoverRibbon(ctx, driver, status, clockLabel) {
   ctx.font = "700 18px Avenir Next Condensed";
   ctx.fillText(status, width - 28, 84);
 
+  if (telemetry) {
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#f7f1e7";
+    ctx.font = "700 16px IBM Plex Mono";
+    ctx.fillText(
+      `${String(telemetry.speed).padStart(3, " ")} KM/H   RPM ${String(telemetry.rpm).padStart(5, " ")}   THR ${String(telemetry.throttle).padStart(3, " ")}%`,
+      24,
+      108
+    );
+  }
+
   ctx.beginPath();
-  ctx.moveTo(width / 2 - 18, 108);
-  ctx.lineTo(width / 2 + 18, 108);
-  ctx.lineTo(width / 2, 132);
+  ctx.moveTo(width / 2 - 18, 120);
+  ctx.lineTo(width / 2 + 18, 120);
+  ctx.lineTo(width / 2, 134);
   ctx.closePath();
   ctx.fillStyle = "rgba(8, 11, 15, 0.92)";
   ctx.fill();
@@ -1452,6 +1577,73 @@ function createStarField() {
       opacity: 0.8
     })
   );
+}
+
+function sampleTelemetry(samples, currentTime) {
+  if (!samples || samples.length === 0) {
+    return null;
+  }
+
+  if (samples.length === 1) {
+    return normalizeTelemetrySample(samples[0]);
+  }
+
+  if (currentTime <= samples[0][0]) {
+    return normalizeTelemetrySample(samples[0]);
+  }
+
+  let low = 0;
+  let high = samples.length - 1;
+
+  while (low <= high) {
+    const middle = Math.floor((low + high) / 2);
+    const middleTime = samples[middle][0];
+
+    if (middleTime === currentTime) {
+      return normalizeTelemetrySample(samples[middle]);
+    }
+
+    if (middleTime < currentTime) {
+      low = middle + 1;
+    } else {
+      high = middle - 1;
+    }
+  }
+
+  const previousIndex = Math.max(0, low - 1);
+  const nextIndex = Math.min(samples.length - 1, low);
+  const previous = samples[previousIndex];
+  const next = samples[nextIndex];
+
+  if (!previous || !next) {
+    return null;
+  }
+
+  const gap = next[0] - previous[0];
+  if (gap <= 0 || gap > 6) {
+    return normalizeTelemetrySample(previous);
+  }
+
+  const alpha = clampValue((currentTime - previous[0]) / gap, 0, 1);
+  return {
+    speed: Math.round(lerpValue(previous[1], next[1], alpha)),
+    rpm: Math.round(lerpValue(previous[2], next[2], alpha)),
+    throttle: Math.round(lerpValue(previous[3], next[3], alpha)),
+    brake: alpha < 0.5 ? previous[4] : next[4]
+  };
+}
+
+function normalizeTelemetrySample(sample) {
+  if (!sample) {
+    return null;
+  }
+
+  return {
+    speed: sample[1],
+    rpm: sample[2],
+    throttle: sample[3],
+    brake: sample[4]
+  };
 }
 
 function formatClock(totalSeconds) {
@@ -1498,6 +1690,30 @@ function formatShortDateTime(isoValue) {
     hour: "2-digit",
     minute: "2-digit"
   });
+}
+
+function formatSpeed(value) {
+  if (value === null || value === undefined) {
+    return "-";
+  }
+
+  return `${value} km/h`;
+}
+
+function formatRpm(value) {
+  if (value === null || value === undefined) {
+    return "-";
+  }
+
+  return `${Number(value).toLocaleString()} rpm`;
+}
+
+function formatPercent(value) {
+  if (value === null || value === undefined) {
+    return "-";
+  }
+
+  return `${value}%`;
 }
 
 function roundRect(ctx, x, y, width, height, radius) {
