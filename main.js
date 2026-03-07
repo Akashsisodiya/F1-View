@@ -1,0 +1,1319 @@
+let THREE = null;
+let OrbitControls = null;
+let scene = null;
+let camera = null;
+let renderer = null;
+let controls = null;
+let halo = null;
+let starField = null;
+let trackRoot = null;
+let carsRoot = null;
+let hoverRibbon = null;
+let clock = null;
+let raycaster = null;
+let pointer = null;
+let sceneReady = false;
+
+const elements = {
+  dayForm: document.querySelector("#day-form"),
+  dayInput: document.querySelector("#day-input"),
+  loadDayButton: document.querySelector("#load-day-button"),
+  sessionSelect: document.querySelector("#session-select"),
+  statusBanner: document.querySelector("#status-banner"),
+  eventValue: document.querySelector("#event-value"),
+  locationValue: document.querySelector("#location-value"),
+  sessionValue: document.querySelector("#session-value"),
+  sessionDateValue: document.querySelector("#session-date-value"),
+  fastestValue: document.querySelector("#fastest-value"),
+  lapCountValue: document.querySelector("#lap-count-value"),
+  driverColor: document.querySelector("#driver-color"),
+  driverTitle: document.querySelector("#driver-title"),
+  driverSubtitle: document.querySelector("#driver-subtitle"),
+  driverTeam: document.querySelector("#driver-team"),
+  driverNumber: document.querySelector("#driver-number"),
+  driverState: document.querySelector("#driver-state"),
+  driverClock: document.querySelector("#driver-clock"),
+  stageTitle: document.querySelector("#stage-title"),
+  playToggle: document.querySelector("#play-toggle"),
+  speedSelect: document.querySelector("#speed-select"),
+  playbackClock: document.querySelector("#playback-clock"),
+  playbackTotal: document.querySelector("#playback-total"),
+  timeline: document.querySelector("#timeline"),
+  timelineLabel: document.querySelector("#timeline-label"),
+  overlayPill: document.querySelector("#overlay-pill"),
+  overlayText: document.querySelector("#overlay-text"),
+  canvas: document.querySelector("#scene"),
+  sceneWrap: document.querySelector("#scene-wrap")
+};
+
+const state = {
+  sessions: [],
+  sessionMeta: null,
+  data: null,
+  driverVisuals: new Map(),
+  playbackTime: 0,
+  playbackSpeed: Number(elements.speedSelect.value),
+  isPlaying: false,
+  isScrubbing: false,
+  hoveredDriverNumber: null,
+  trackTransform: null,
+  selectableMeshes: [],
+  pointerInsideScene: false
+};
+
+const RECENT_FALLBACK_LIMIT = 18;
+
+elements.canvas.addEventListener("pointermove", onScenePointerMove);
+elements.canvas.addEventListener("pointerleave", onScenePointerLeave);
+elements.loadDayButton.addEventListener("click", () => {
+  loadDay(elements.dayInput.value);
+});
+elements.dayForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  loadDay(elements.dayInput.value);
+});
+elements.sessionSelect.addEventListener("change", () => {
+  if (elements.sessionSelect.value !== "") {
+    loadSession(Number(elements.sessionSelect.value));
+  }
+});
+elements.playToggle.addEventListener("click", () => {
+  state.isPlaying = !state.isPlaying;
+  syncPlaybackUi();
+});
+elements.speedSelect.addEventListener("change", () => {
+  state.playbackSpeed = Number(elements.speedSelect.value);
+});
+elements.timeline.addEventListener("pointerdown", () => {
+  state.isScrubbing = true;
+});
+elements.timeline.addEventListener("pointerup", () => {
+  state.isScrubbing = false;
+});
+elements.timeline.addEventListener("input", () => {
+  state.playbackTime = Number(elements.timeline.value);
+  state.isPlaying = false;
+  syncPlaybackUi();
+  renderCars();
+});
+
+window.addEventListener("resize", resize);
+syncPlaybackUi();
+resetDriverPanel();
+init();
+animate();
+
+async function init() {
+  const initialDate = getInitialDate();
+  elements.dayInput.value = initialDate;
+  const sceneInitPromise = initializeScene();
+  const loaded = await loadDay(initialDate);
+  if (!loaded) {
+    await loadRecentFallback(initialDate);
+  }
+  await sceneInitPromise;
+}
+
+async function initializeScene() {
+  if (sceneReady) {
+    return true;
+  }
+
+  elements.overlayPill.textContent = "Loading 3D";
+  elements.overlayText.textContent = "Initializing the local Three.js viewer...";
+
+  try {
+    const modules = await loadSceneModules();
+    THREE = modules.THREE;
+    OrbitControls = modules.OrbitControls;
+
+    scene = new THREE.Scene();
+    scene.fog = new THREE.FogExp2(0x050709, 0.03);
+
+    camera = new THREE.PerspectiveCamera(55, 1, 0.1, 400);
+    camera.position.set(0, 22, 32);
+
+    renderer = new THREE.WebGLRenderer({
+      canvas: elements.canvas,
+      antialias: true,
+      alpha: true
+    });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+    controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.minDistance = 12;
+    controls.maxDistance = 120;
+    controls.target.set(0, 0, 0);
+
+    scene.add(new THREE.AmbientLight(0xf0e7d8, 1.3));
+
+    const keyLight = new THREE.DirectionalLight(0xfff1d8, 1.8);
+    keyLight.position.set(18, 26, 14);
+    scene.add(keyLight);
+
+    const rimLight = new THREE.PointLight(0x64d6df, 45, 120, 2);
+    rimLight.position.set(-18, 20, -10);
+    scene.add(rimLight);
+
+    const ground = new THREE.Mesh(
+      new THREE.CircleGeometry(84, 96),
+      new THREE.MeshStandardMaterial({
+        color: 0x0b1014,
+        transparent: true,
+        opacity: 0.74,
+        roughness: 0.96,
+        metalness: 0.08
+      })
+    );
+    ground.rotation.x = -Math.PI / 2;
+    ground.position.y = -2.4;
+    scene.add(ground);
+
+    const grid = new THREE.GridHelper(140, 32, 0x3f4b51, 0x20282d);
+    grid.position.y = -2.32;
+    scene.add(grid);
+
+    halo = new THREE.Mesh(
+      new THREE.RingGeometry(28, 44, 96),
+      new THREE.MeshBasicMaterial({
+        color: 0xff6a13,
+        transparent: true,
+        opacity: 0.11,
+        side: THREE.DoubleSide
+      })
+    );
+    halo.rotation.x = -Math.PI / 2;
+    halo.position.y = -0.46;
+    scene.add(halo);
+
+    starField = createStarField();
+    scene.add(starField);
+
+    trackRoot = new THREE.Group();
+    scene.add(trackRoot);
+
+    carsRoot = new THREE.Group();
+    scene.add(carsRoot);
+
+    clock = new THREE.Clock();
+    raycaster = new THREE.Raycaster();
+    pointer = new THREE.Vector2();
+    sceneReady = true;
+
+    resize();
+
+    if (state.data) {
+      buildTrack(state.data);
+      renderCars();
+    } else {
+      elements.overlayPill.textContent = "3D ready";
+      elements.overlayText.textContent = "The track and car dots appear here after telemetry loads.";
+      renderer.render(scene, camera);
+    }
+
+    return true;
+  } catch (error) {
+    handleSceneInitializationError(error);
+    return false;
+  }
+}
+
+async function loadSceneModules() {
+  try {
+    const [threeModule, controlsModule] = await Promise.all([
+      import("three"),
+      import("three/addons/controls/OrbitControls.js")
+    ]);
+
+    return {
+      THREE: threeModule,
+      OrbitControls: controlsModule.OrbitControls
+    };
+  } catch (localError) {
+    throw new Error(`Unable to load the local Three.js modules: ${localError.message}`);
+  }
+}
+
+function handleSceneInitializationError(error) {
+  sceneReady = false;
+  console.error(error);
+  setStatus(`3D viewer startup failed: ${error.message}`, "error");
+  elements.overlayPill.textContent = "3D unavailable";
+  elements.overlayText.textContent = `The session data can still load, but the 3D viewer failed to start: ${error.message}`;
+}
+
+function getInitialDate() {
+  const params = new URLSearchParams(window.location.search);
+  const dateFromUrl = params.get("date");
+  if (dateFromUrl) {
+    return dateFromUrl;
+  }
+
+  const today = new Date();
+  const offset = today.getTimezoneOffset();
+  const localDate = new Date(today.getTime() - offset * 60_000);
+  return localDate.toISOString().slice(0, 10);
+}
+
+async function fetchJson(url, { timeoutMs = 15000 } = {}) {
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const response = await fetch(url, { signal: controller.signal });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const message = payload.error || `Request failed: ${response.status}`;
+      throw new Error(message);
+    }
+    return payload;
+  } catch (error) {
+    if (error.name === "AbortError") {
+      throw new Error("The session request timed out before FastF1 returned telemetry");
+    }
+    throw error;
+  } finally {
+    window.clearTimeout(timeoutId);
+  }
+}
+
+async function loadDay(dayValue, { preferredSessionName = null } = {}) {
+  if (!dayValue) {
+    return false;
+  }
+
+  elements.loadDayButton.disabled = true;
+  elements.sessionSelect.disabled = true;
+  setStatus("Loading sessions scheduled on that day...");
+
+  const nextUrl = new URL(window.location.href);
+  nextUrl.searchParams.set("date", dayValue);
+  window.history.replaceState({}, "", nextUrl);
+
+  try {
+    const payload = await fetchJson(`/api/day?date=${encodeURIComponent(dayValue)}`, {
+      timeoutMs: 15000
+    });
+    state.sessions = payload.sessions || [];
+    populateSessionSelect(state.sessions);
+
+    if (state.sessions.length === 0) {
+      clearSessionState();
+      const nearbyText = (payload.nearby || [])
+        .map((item) => `${item.date}: ${item.eventName} ${item.sessionName}`)
+        .join(" • ");
+      setStatus(
+        nearbyText
+          ? `No F1 sessions were scheduled on ${dayValue}. Nearby race-weekend sessions: ${nearbyText}.`
+          : `No F1 sessions were scheduled on ${dayValue}.`,
+        "error"
+      );
+      return false;
+    }
+
+    setStatus(`Found ${state.sessions.length} session${state.sessions.length > 1 ? "s" : ""} on ${dayValue}.`, "success");
+    const preferredIndex = preferredSessionName
+      ? Math.max(0, state.sessions.findIndex((session) => session.session_name === preferredSessionName))
+      : 0;
+    const result = await tryLoadAvailableSession(preferredIndex);
+
+    if (result.ok) {
+      return true;
+    }
+
+    if (!state.data) {
+      clearSessionState();
+    }
+    setStatus(formatSessionLoadError(result.error, dayValue), "error");
+    return false;
+  } catch (error) {
+    clearSessionState();
+    setStatus(`${error.message}. Start the backend with FastF1 installed.`, "error");
+    return false;
+  } finally {
+    elements.loadDayButton.disabled = false;
+    elements.sessionSelect.disabled = state.sessions.length === 0;
+  }
+}
+
+async function tryLoadAvailableSession(preferredIndex = 0) {
+  const indices = state.sessions.map((_, index) => index);
+  if (preferredIndex >= 0 && preferredIndex < indices.length) {
+    indices.splice(preferredIndex, 1);
+    indices.unshift(preferredIndex);
+  }
+
+  let lastError = null;
+
+  for (const index of indices) {
+    elements.sessionSelect.value = String(index);
+    const result = await loadSession(index, { silentError: true });
+    if (result.ok) {
+      return result;
+    }
+    lastError = result.error;
+  }
+
+  return {
+    ok: false,
+    error: lastError || new Error("No session on this day returned usable position telemetry.")
+  };
+}
+
+function populateSessionSelect(sessions) {
+  elements.sessionSelect.innerHTML = "";
+
+  if (sessions.length === 0) {
+    const option = document.createElement("option");
+    option.value = "";
+    option.textContent = "No sessions found for this day";
+    elements.sessionSelect.appendChild(option);
+    return;
+  }
+
+  sessions.forEach((session, index) => {
+    const option = document.createElement("option");
+    option.value = String(index);
+    option.textContent = formatSessionOption(session);
+    elements.sessionSelect.appendChild(option);
+  });
+
+  elements.sessionSelect.value = "0";
+}
+
+function formatSessionOption(session) {
+  const localTime = formatShortDateTime(session.session_date);
+  return `${session.session_name} • ${session.event_name} • ${localTime}`;
+}
+
+async function loadSession(sessionIndex, { silentError = false } = {}) {
+  const session = state.sessions[sessionIndex];
+  if (!session) {
+    return { ok: false, error: new Error("Session not found.") };
+  }
+
+  if (!session.telemetry_available) {
+    const error = new Error("FastF1 does not expose position telemetry for this session.");
+    if (!silentError) {
+      setStatus(error.message, "error");
+    }
+    return { ok: false, error };
+  }
+
+  elements.sessionSelect.disabled = true;
+  elements.playToggle.disabled = true;
+  elements.timeline.disabled = true;
+  setStatus(`Loading telemetry for ${session.event_name} ${session.session_name}...`);
+
+  try {
+    const payload = await fetchJson(
+      `/api/session?year=${encodeURIComponent(session.year)}&round=${encodeURIComponent(session.round_number)}&session=${encodeURIComponent(session.session_name)}`,
+      { timeoutMs: 30000 }
+    );
+
+    state.sessionMeta = session;
+    state.data = payload;
+    state.playbackTime = 0;
+    state.isPlaying = true;
+
+    buildTrack(payload);
+    updateSessionCards(payload);
+    updateTimelineUi();
+
+    elements.playToggle.disabled = false;
+    elements.timeline.disabled = false;
+    if (sceneReady) {
+      elements.overlayPill.textContent = `${payload.eventName} • ${payload.sessionName}`;
+      elements.overlayText.textContent = "Drag to orbit, scroll to zoom, and hover over a dot to inspect a car.";
+    } else {
+      elements.overlayPill.textContent = "Telemetry loaded";
+      elements.overlayText.textContent =
+        "Session data loaded successfully. The 3D viewer is still starting up or is unavailable in this browser.";
+    }
+    elements.stageTitle.textContent = `${payload.sessionName} track playback`;
+
+    clearHoveredDriver();
+    setStatus(`Telemetry loaded for ${payload.eventName} ${payload.sessionName}.`, "success");
+    return { ok: true, payload };
+  } catch (error) {
+    if (!silentError) {
+      setStatus(formatSessionLoadError(error, session.session_date?.slice(0, 10)), "error");
+    }
+    return { ok: false, error };
+  } finally {
+    elements.sessionSelect.disabled = state.sessions.length === 0;
+    elements.playToggle.disabled = !state.data;
+    elements.timeline.disabled = !state.data;
+    syncPlaybackUi();
+  }
+}
+
+function clearSessionState() {
+  state.sessionMeta = null;
+  state.data = null;
+  state.playbackTime = 0;
+  state.isPlaying = false;
+  state.hoveredDriverNumber = null;
+  clearTrack();
+  resetFactCards();
+  resetDriverPanel();
+  updateTimelineUi();
+  syncPlaybackUi();
+  elements.playToggle.disabled = true;
+  elements.timeline.disabled = true;
+  elements.stageTitle.textContent = "Waiting for telemetry";
+  elements.overlayPill.textContent = "No session loaded";
+  elements.overlayText.textContent = "The track and car dots appear here after telemetry loads.";
+}
+
+function resetFactCards() {
+  elements.eventValue.textContent = "No session loaded";
+  elements.locationValue.textContent = "Circuit information appears here.";
+  elements.sessionValue.textContent = "-";
+  elements.sessionDateValue.textContent = "Choose a date and session.";
+  elements.fastestValue.textContent = "-";
+  elements.lapCountValue.textContent = "Lap summary loads with telemetry.";
+}
+
+function resetDriverPanel() {
+  elements.driverColor.style.background = "linear-gradient(180deg, #ff6a13, rgba(255, 255, 255, 0.2))";
+  elements.driverColor.style.boxShadow = "0 0 18px rgba(255, 106, 19, 0.34)";
+  elements.driverTitle.textContent = "Hover a car";
+  elements.driverSubtitle.textContent = "Move over a team-colored dot to see the ribbon and car details.";
+  elements.driverTeam.textContent = "-";
+  elements.driverNumber.textContent = "-";
+  elements.driverState.textContent = "-";
+  elements.driverClock.textContent = formatClock(state.playbackTime);
+}
+
+function updateSessionCards(data) {
+  elements.eventValue.textContent = data.eventName;
+  elements.locationValue.textContent = [data.location, data.country].filter(Boolean).join(", ");
+  elements.sessionValue.textContent = data.sessionName;
+  elements.sessionDateValue.textContent = formatLongDateTime(data.sessionDate);
+  elements.fastestValue.textContent = data.summary.fastestLapDriver
+    ? `${data.summary.fastestLapDriver} • ${formatLapTime(data.summary.fastestLapSeconds)}`
+    : "No fastest lap";
+  elements.lapCountValue.textContent = `${data.summary.lapCount} recorded laps • ${data.summary.driverCount} drivers`;
+  elements.playbackTotal.textContent = formatClock(data.durationSeconds);
+}
+
+function updateTimelineUi() {
+  const total = state.data?.durationSeconds ?? 0;
+  elements.timeline.max = String(Math.max(total, 1));
+  elements.timeline.value = String(Math.min(state.playbackTime, total));
+  elements.timelineLabel.textContent = `${formatClock(state.playbackTime)} / ${formatClock(total)}`;
+  elements.playbackClock.textContent = formatClock(state.playbackTime);
+  elements.playbackTotal.textContent = formatClock(total);
+}
+
+function syncPlaybackUi() {
+  elements.playToggle.textContent = state.isPlaying ? "Pause" : "Play";
+}
+
+function setStatus(message, tone = "default") {
+  elements.statusBanner.textContent = message;
+  elements.statusBanner.className = "status-banner";
+  if (tone === "error") {
+    elements.statusBanner.classList.add("is-error");
+  }
+  if (tone === "success") {
+    elements.statusBanner.classList.add("is-success");
+  }
+}
+
+async function loadRecentFallback(failedDate) {
+  const searchDate = shiftIsoDate(failedDate, -1);
+  setStatus(`Telemetry for ${failedDate} is not ready yet. Looking for the most recent completed session...`);
+
+  try {
+    const payload = await fetchJson(
+      `/api/recent?date=${encodeURIComponent(searchDate)}&limit=${RECENT_FALLBACK_LIMIT}`,
+      { timeoutMs: 15000 }
+    );
+
+    for (const session of payload.sessions || []) {
+      if (!session.telemetry_available) {
+        continue;
+      }
+
+      const sessionDay = session.session_date.slice(0, 10);
+      elements.dayInput.value = sessionDay;
+
+      const loaded = await loadDay(sessionDay, {
+        preferredSessionName: session.session_name
+      });
+
+      if (loaded) {
+        setStatus(
+          `Telemetry for ${failedDate} is not ready yet. Loaded the most recent available session instead: ${session.event_name} ${session.session_name} on ${sessionDay}.`,
+          "success"
+        );
+        return true;
+      }
+    }
+
+    elements.dayInput.value = failedDate;
+    setStatus(
+      `Telemetry for ${failedDate} is not ready yet, and no recent completed session could be loaded automatically.`,
+      "error"
+    );
+    return false;
+  } catch (error) {
+    elements.dayInput.value = failedDate;
+    setStatus(`${error.message}.`, "error");
+    return false;
+  }
+}
+
+function formatSessionLoadError(error, dayValue = null) {
+  const message = error?.message || String(error);
+
+  if (message.includes("not been loaded yet")) {
+    return dayValue
+      ? `FastF1 has not published usable position telemetry for ${dayValue} yet. Try an earlier completed session or wait a bit longer.`
+      : "FastF1 has not published usable position telemetry for this session yet. Try an earlier completed session or wait a bit longer.";
+  }
+
+  if (message.includes("No position samples")) {
+    return "FastF1 returned the session, but no usable position samples were available for the cars.";
+  }
+
+  if (message.includes("timed out")) {
+    return "FastF1 took too long to return telemetry for this session. Try an older completed session.";
+  }
+
+  return message;
+}
+
+function shiftIsoDate(isoDate, dayOffset) {
+  const date = new Date(`${isoDate}T00:00:00Z`);
+  date.setUTCDate(date.getUTCDate() + dayOffset);
+  return date.toISOString().slice(0, 10);
+}
+
+function buildTrack(data) {
+  if (!sceneReady || !THREE || !trackRoot || !carsRoot) {
+    elements.overlayPill.textContent = "3D pending";
+    elements.overlayText.textContent = "Telemetry loaded. The 3D viewer is still initializing or unavailable.";
+    return;
+  }
+
+  clearTrack();
+
+  if (!data.track || data.track.length < 6) {
+    elements.overlayText.textContent = "Telemetry loaded, but the track reference could not be reconstructed.";
+    return;
+  }
+
+  state.trackTransform = createTrackTransform(data.track);
+  const transformedTrack = data.track.map((point) => state.trackTransform.toWorld(point));
+  const curve = new THREE.CatmullRomCurve3(transformedTrack, true, "centripetal", 0.6);
+  const sampledTrack = curve.getSpacedPoints(900);
+  sampledTrack.pop();
+  const trackFrames = createTrackFrames(sampledTrack);
+
+  const runoff = new THREE.Mesh(
+    createTrackStripGeometry(trackFrames, 3.5, -0.05),
+    new THREE.MeshStandardMaterial({
+      color: 0x0f1418,
+      roughness: 0.96,
+      metalness: 0.05,
+      transparent: true,
+      opacity: 0.88,
+      side: THREE.DoubleSide
+    })
+  );
+  trackRoot.add(runoff);
+
+  const asphalt = new THREE.Mesh(
+    createTrackStripGeometry(trackFrames, 2.7, 0.02),
+    new THREE.MeshStandardMaterial({
+      color: 0x262c31,
+      roughness: 0.94,
+      metalness: 0.06,
+      side: THREE.DoubleSide
+    })
+  );
+  trackRoot.add(asphalt);
+
+  const sheen = new THREE.Mesh(
+    createTrackStripGeometry(trackFrames, 2.34, 0.028),
+    new THREE.MeshStandardMaterial({
+      color: 0x343c42,
+      roughness: 0.72,
+      metalness: 0.12,
+      transparent: true,
+      opacity: 0.44,
+      side: THREE.DoubleSide
+    })
+  );
+  trackRoot.add(sheen);
+
+  const laneLineMaterial = new THREE.LineBasicMaterial({
+    color: 0xf6f1e8,
+    transparent: true,
+    opacity: 0.96
+  });
+  trackRoot.add(new THREE.LineLoop(createOffsetLineGeometry(trackFrames, 1.26, 0.05), laneLineMaterial));
+  trackRoot.add(new THREE.LineLoop(createOffsetLineGeometry(trackFrames, -1.26, 0.05), laneLineMaterial));
+
+  const centerLine = new THREE.LineLoop(
+    createOffsetLineGeometry(trackFrames, 0, 0.055),
+    new THREE.LineDashedMaterial({
+      color: 0xece4d5,
+      dashSize: 0.5,
+      gapSize: 0.35,
+      transparent: true,
+      opacity: 0.8
+    })
+  );
+  centerLine.computeLineDistances();
+  trackRoot.add(centerLine);
+
+  const curbGlow = new THREE.LineLoop(
+    createOffsetLineGeometry(trackFrames, 1.38, 0.04),
+    new THREE.LineBasicMaterial({
+      color: 0xff6a13,
+      transparent: true,
+      opacity: 0.32
+    })
+  );
+  trackRoot.add(curbGlow);
+
+  const curbGlowMirror = new THREE.LineLoop(
+    createOffsetLineGeometry(trackFrames, -1.38, 0.04),
+    new THREE.LineBasicMaterial({
+      color: 0xff6a13,
+      transparent: true,
+      opacity: 0.32
+    })
+  );
+  trackRoot.add(curbGlowMirror);
+
+  hoverRibbon = createHoverRibbonSprite();
+  hoverRibbon.visible = false;
+  carsRoot.add(hoverRibbon);
+
+  const carGeometry = new THREE.SphereGeometry(0.34, 18, 18);
+  const glowGeometry = new THREE.SphereGeometry(0.72, 16, 16);
+  const coreGeometry = new THREE.SphereGeometry(0.12, 12, 12);
+
+  data.drivers.forEach((driver) => {
+    const group = new THREE.Group();
+
+    const glow = new THREE.Mesh(
+      glowGeometry,
+      new THREE.MeshBasicMaterial({
+        color: driver.color,
+        transparent: true,
+        opacity: 0.2,
+        depthWrite: false
+      })
+    );
+
+    const car = new THREE.Mesh(
+      carGeometry,
+      new THREE.MeshStandardMaterial({
+        color: driver.color,
+        emissive: driver.color,
+        emissiveIntensity: 1.05,
+        metalness: 0.06,
+        roughness: 0.24
+      })
+    );
+    car.userData.driverNumber = driver.number;
+
+    const core = new THREE.Mesh(
+      coreGeometry,
+      new THREE.MeshBasicMaterial({
+        color: 0xf6f8fb,
+        transparent: true,
+        opacity: 0.94
+      })
+    );
+    core.scale.setScalar(0.92);
+
+    group.add(glow, car, core);
+    carsRoot.add(group);
+
+    state.driverVisuals.set(driver.number, {
+      driver,
+      group,
+      car,
+      glow,
+      core
+    });
+    state.selectableMeshes.push(car);
+  });
+
+  positionCameraForTrack(state.trackTransform.bounds);
+  renderCars();
+}
+
+function clearTrack() {
+  state.driverVisuals.clear();
+  state.selectableMeshes = [];
+  state.trackTransform = null;
+  state.hoveredDriverNumber = null;
+  hoverRibbon = null;
+
+  if (!trackRoot || !carsRoot) {
+    return;
+  }
+
+  disposeChildren(trackRoot);
+  disposeChildren(carsRoot);
+}
+
+function disposeChildren(root) {
+  while (root.children.length) {
+    const child = root.children[root.children.length - 1];
+    root.remove(child);
+    disposeObject(child);
+  }
+}
+
+function disposeObject(object) {
+  if (object.geometry) {
+    object.geometry.dispose();
+  }
+  if (object.material) {
+    if (Array.isArray(object.material)) {
+      object.material.forEach((material) => {
+        material.map?.dispose();
+        material.dispose();
+      });
+    } else {
+      object.material.map?.dispose();
+      object.material.dispose();
+    }
+  }
+  if (object.children) {
+    object.children.forEach((child) => disposeObject(child));
+  }
+}
+
+function createTrackTransform(trackPoints) {
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  let minZ = Infinity;
+  let maxZ = -Infinity;
+
+  trackPoints.forEach(([x, y, z]) => {
+    minX = Math.min(minX, x);
+    maxX = Math.max(maxX, x);
+    minY = Math.min(minY, y);
+    maxY = Math.max(maxY, y);
+    minZ = Math.min(minZ, z);
+    maxZ = Math.max(maxZ, z);
+  });
+
+  const spanX = maxX - minX;
+  const spanY = maxY - minY;
+  const longestSpan = Math.max(spanX, spanY, 1);
+  const scale = 26 / longestSpan;
+  const verticalScale = Math.max(scale * 4.6, 0.06);
+  const centerX = (minX + maxX) / 2;
+  const centerY = (minY + maxY) / 2;
+  const verticalLift = (-minZ * verticalScale) + 0.42;
+
+  return {
+    bounds: {
+      width: spanX * scale,
+      depth: spanY * scale,
+      height: Math.max((maxZ - minZ) * verticalScale + verticalLift, 2)
+    },
+    toWorld([x, y, z]) {
+      return new THREE.Vector3((x - centerX) * scale, z * verticalScale + verticalLift, -(y - centerY) * scale);
+    }
+  };
+}
+
+function createTrackFrames(points) {
+  const up = new THREE.Vector3(0, 1, 0);
+  let previousLateral = new THREE.Vector3(1, 0, 0);
+
+  return points.map((point, index) => {
+    const previousPoint = points[(index - 1 + points.length) % points.length];
+    const nextPoint = points[(index + 1) % points.length];
+    const tangent = nextPoint.clone().sub(previousPoint);
+
+    if (tangent.lengthSq() === 0) {
+      tangent.set(1, 0, 0);
+    } else {
+      tangent.normalize();
+    }
+
+    const lateral = new THREE.Vector3().crossVectors(up, tangent);
+    if (lateral.lengthSq() < 1e-6) {
+      lateral.copy(previousLateral);
+    } else {
+      lateral.normalize();
+      previousLateral = lateral.clone();
+    }
+
+    return {
+      center: point.clone(),
+      lateral
+    };
+  });
+}
+
+function createTrackStripGeometry(trackFrames, width, elevation = 0) {
+  const geometry = new THREE.BufferGeometry();
+  const vertices = [];
+  const indices = [];
+  const normals = [];
+  const halfWidth = width / 2;
+
+  trackFrames.forEach((frame) => {
+    const left = frame.center.clone().addScaledVector(frame.lateral, halfWidth);
+    const right = frame.center.clone().addScaledVector(frame.lateral, -halfWidth);
+    left.y += elevation;
+    right.y += elevation;
+
+    vertices.push(left.x, left.y, left.z, right.x, right.y, right.z);
+    normals.push(0, 1, 0, 0, 1, 0);
+  });
+
+  for (let index = 0; index < trackFrames.length; index += 1) {
+    const nextIndex = (index + 1) % trackFrames.length;
+    const base = index * 2;
+    const nextBase = nextIndex * 2;
+
+    indices.push(base, base + 1, nextBase);
+    indices.push(base + 1, nextBase + 1, nextBase);
+  }
+
+  geometry.setAttribute("position", new THREE.Float32BufferAttribute(vertices, 3));
+  geometry.setAttribute("normal", new THREE.Float32BufferAttribute(normals, 3));
+  geometry.setIndex(indices);
+  return geometry;
+}
+
+function createOffsetLineGeometry(trackFrames, offset, elevation = 0) {
+  const points = trackFrames.map((frame) => {
+    const point = frame.center.clone().addScaledVector(frame.lateral, offset);
+    point.y += elevation;
+    return point;
+  });
+
+  return new THREE.BufferGeometry().setFromPoints(points);
+}
+
+function positionCameraForTrack(bounds) {
+  if (!camera || !controls) {
+    return;
+  }
+
+  const maxSpan = Math.max(bounds.width, bounds.depth, 18);
+  camera.position.set(maxSpan * 0.46, Math.max(bounds.height * 4.8, 18), maxSpan * 0.68);
+  controls.target.set(0, 0, 0);
+  controls.update();
+}
+
+function renderCars() {
+  if (!sceneReady || !state.data || !state.trackTransform) {
+    updateTimelineUi();
+    return;
+  }
+
+  let hoveredState = null;
+
+  state.driverVisuals.forEach((visual, driverNumber) => {
+    const snapshot = sampleDriver(visual.driver.positions, state.playbackTime);
+    if (!snapshot) {
+      visual.group.visible = false;
+      return;
+    }
+
+    visual.group.visible = true;
+    visual.group.position.copy(state.trackTransform.toWorld(snapshot.point));
+
+    const isHovered = state.hoveredDriverNumber === driverNumber;
+    visual.group.scale.setScalar(isHovered ? 1.22 : 1);
+    visual.glow.material.opacity = isHovered ? 0.36 : 0.2;
+    visual.core.material.opacity = isHovered ? 1 : 0.94;
+
+    if (isHovered) {
+      hoveredState = {
+        driver: visual.driver,
+        snapshot,
+        position: visual.group.position
+      };
+    }
+  });
+
+  updateTimelineUi();
+  updateHoveredDriverCard(hoveredState);
+  updateHoverRibbon(hoveredState);
+}
+
+function sampleDriver(samples, currentTime) {
+  if (!samples || samples.length === 0) {
+    return null;
+  }
+
+  if (samples.length === 1) {
+    return samples[0][4] === 1 ? { point: samples[0].slice(1, 4), onTrack: true } : null;
+  }
+
+  if (currentTime <= samples[0][0]) {
+    return samples[0][4] === 1 ? { point: samples[0].slice(1, 4), onTrack: true } : null;
+  }
+
+  let low = 0;
+  let high = samples.length - 1;
+
+  while (low <= high) {
+    const middle = Math.floor((low + high) / 2);
+    const middleTime = samples[middle][0];
+
+    if (middleTime === currentTime) {
+      return samples[middle][4] === 1 ? { point: samples[middle].slice(1, 4), onTrack: true } : null;
+    }
+
+    if (middleTime < currentTime) {
+      low = middle + 1;
+    } else {
+      high = middle - 1;
+    }
+  }
+
+  const previousIndex = Math.max(0, low - 1);
+  const nextIndex = Math.min(samples.length - 1, low);
+  const previous = samples[previousIndex];
+  const next = samples[nextIndex];
+
+  if (!previous || !next) {
+    return null;
+  }
+
+  if (previous[4] !== 1 || next[4] !== 1) {
+    return null;
+  }
+
+  const gap = next[0] - previous[0];
+  if (gap <= 0 || gap > 6) {
+    return null;
+  }
+
+  const alpha = clampValue((currentTime - previous[0]) / gap, 0, 1);
+  return {
+    point: [
+      lerpValue(previous[1], next[1], alpha),
+      lerpValue(previous[2], next[2], alpha),
+      lerpValue(previous[3], next[3], alpha)
+    ],
+    onTrack: true
+  };
+}
+
+function setHoveredDriver(driverNumber) {
+  state.hoveredDriverNumber = driverNumber;
+  renderCars();
+}
+
+function clearHoveredDriver() {
+  state.hoveredDriverNumber = null;
+  elements.canvas.style.cursor = "default";
+  updateHoverRibbon(null);
+  resetDriverPanel();
+  renderCars();
+}
+
+function updateHoveredDriverCard(hoveredState) {
+  if (!state.data || !hoveredState?.driver) {
+    elements.driverClock.textContent = formatClock(state.playbackTime);
+    return;
+  }
+
+  const { driver, snapshot } = hoveredState;
+
+  elements.driverTitle.textContent = driver.abbreviation;
+  elements.driverSubtitle.textContent = `${driver.team} · team color`;
+  elements.driverTeam.textContent = driver.team;
+  elements.driverNumber.textContent = `#${driver.number}`;
+  elements.driverState.textContent = snapshot?.onTrack ? "On track" : "No live sample";
+  elements.driverClock.textContent = formatClock(state.playbackTime);
+  elements.driverColor.style.background = `linear-gradient(180deg, ${driver.color}, rgba(255, 255, 255, 0.18))`;
+  elements.driverColor.style.boxShadow = `0 0 18px ${hexToRgba(driver.color, 0.45)}`;
+}
+
+function onScenePointerMove(event) {
+  if (!sceneReady || !raycaster || !camera || !pointer || state.selectableMeshes.length === 0) {
+    return;
+  }
+
+  const rect = elements.canvas.getBoundingClientRect();
+  state.pointerInsideScene = true;
+  pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+  pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+
+  raycaster.setFromCamera(pointer, camera);
+  const hits = raycaster.intersectObjects(state.selectableMeshes, false);
+  if (hits.length === 0) {
+    clearHoveredDriver();
+    return;
+  }
+
+  const driverNumber = hits[0].object.userData.driverNumber;
+  elements.canvas.style.cursor = "pointer";
+  if (state.hoveredDriverNumber !== driverNumber) {
+    setHoveredDriver(driverNumber);
+  }
+}
+
+function onScenePointerLeave() {
+  state.pointerInsideScene = false;
+  clearHoveredDriver();
+}
+
+function animate() {
+  requestAnimationFrame(animate);
+
+  const delta = clock ? clock.getDelta() : 0;
+  if (starField) {
+    starField.rotation.y += delta * 0.01;
+  }
+  if (halo) {
+    halo.rotation.z += delta * 0.06;
+  }
+
+  if (state.data && state.isPlaying && !state.isScrubbing) {
+    state.playbackTime += delta * state.playbackSpeed;
+    if (state.playbackTime > state.data.durationSeconds) {
+      state.playbackTime = 0;
+    }
+    elements.timeline.value = String(state.playbackTime);
+    renderCars();
+  }
+
+  if (!sceneReady || !controls || !renderer || !scene || !camera) {
+    return;
+  }
+
+  controls.update();
+  renderer.render(scene, camera);
+}
+
+function resize() {
+  if (!sceneReady || !renderer || !camera) {
+    return;
+  }
+
+  const width = elements.sceneWrap.clientWidth;
+  const height = elements.sceneWrap.clientHeight;
+  camera.aspect = width / height;
+  camera.updateProjectionMatrix();
+  renderer.setSize(width, height, false);
+}
+
+function createHoverRibbonSprite() {
+  const canvas = document.createElement("canvas");
+  canvas.width = 420;
+  canvas.height = 140;
+  const ctx = canvas.getContext("2d");
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.needsUpdate = true;
+  texture.colorSpace = THREE.SRGBColorSpace;
+  const material = new THREE.SpriteMaterial({
+    map: texture,
+    transparent: true,
+    depthTest: false,
+    depthWrite: false
+  });
+  const sprite = new THREE.Sprite(material);
+  sprite.scale.set(7.6, 2.56, 1);
+  sprite.renderOrder = 20;
+  sprite.userData = {
+    canvas,
+    ctx,
+    texture,
+    lastKey: ""
+  };
+  return sprite;
+}
+
+function updateHoverRibbon(hoveredState) {
+  if (!hoverRibbon) {
+    return;
+  }
+
+  if (!hoveredState?.driver || !hoveredState?.position) {
+    hoverRibbon.visible = false;
+    hoverRibbon.userData.lastKey = "";
+    return;
+  }
+
+  const { driver, snapshot, position } = hoveredState;
+  const status = snapshot?.onTrack ? "ON TRACK" : "NO SAMPLE";
+  const clockLabel = formatClock(state.playbackTime);
+  const cacheKey = `${driver.number}|${driver.abbreviation}|${driver.team}|${status}|${clockLabel}`;
+
+  if (hoverRibbon.userData.lastKey !== cacheKey) {
+    drawHoverRibbon(hoverRibbon.userData.ctx, driver, status, clockLabel);
+    hoverRibbon.userData.texture.needsUpdate = true;
+    hoverRibbon.userData.lastKey = cacheKey;
+  }
+
+  hoverRibbon.visible = true;
+  hoverRibbon.position.copy(position);
+  hoverRibbon.position.y += 2.0;
+}
+
+function drawHoverRibbon(ctx, driver, status, clockLabel) {
+  const width = 420;
+  const height = 140;
+  ctx.clearRect(0, 0, width, height);
+
+  ctx.shadowColor = "rgba(0, 0, 0, 0.42)";
+  ctx.shadowBlur = 24;
+  ctx.fillStyle = "rgba(8, 11, 15, 0.92)";
+  ctx.strokeStyle = hexToRgba(driver.color, 0.95);
+  ctx.lineWidth = 3;
+  roundRect(ctx, 10, 10, width - 20, 98, 28);
+  ctx.fill();
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+
+  ctx.fillStyle = hexToRgba(driver.color, 0.95);
+  roundRect(ctx, 22, 24, 120, 12, 6);
+  ctx.fill();
+
+  ctx.fillStyle = "#f7f1e7";
+  ctx.font = "700 34px Avenir Next Condensed";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillText(`${driver.abbreviation}  #${driver.number}`, 24, 62);
+
+  ctx.fillStyle = "#bfc5cd";
+  ctx.font = "600 18px Avenir Next Condensed";
+  ctx.fillText(driver.team.toUpperCase(), 24, 92);
+
+  ctx.textAlign = "right";
+  ctx.fillStyle = "#f7f1e7";
+  ctx.font = "700 20px IBM Plex Mono";
+  ctx.fillText(clockLabel, width - 28, 52);
+
+  ctx.fillStyle = hexToRgba(driver.color, 0.9);
+  ctx.font = "700 18px Avenir Next Condensed";
+  ctx.fillText(status, width - 28, 84);
+
+  ctx.beginPath();
+  ctx.moveTo(width / 2 - 18, 108);
+  ctx.lineTo(width / 2 + 18, 108);
+  ctx.lineTo(width / 2, 132);
+  ctx.closePath();
+  ctx.fillStyle = "rgba(8, 11, 15, 0.92)";
+  ctx.fill();
+  ctx.strokeStyle = hexToRgba(driver.color, 0.95);
+  ctx.lineWidth = 3;
+  ctx.stroke();
+}
+
+function createStarField() {
+  const count = 1400;
+  const positions = new Float32Array(count * 3);
+  for (let index = 0; index < count; index += 1) {
+    const radius = 90 + Math.random() * 90;
+    const theta = Math.random() * Math.PI * 2;
+    const phi = Math.acos(2 * Math.random() - 1);
+
+    positions[index * 3] = radius * Math.sin(phi) * Math.cos(theta);
+    positions[index * 3 + 1] = radius * Math.cos(phi);
+    positions[index * 3 + 2] = radius * Math.sin(phi) * Math.sin(theta);
+  }
+
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+
+  return new THREE.Points(
+    geometry,
+    new THREE.PointsMaterial({
+      color: 0xe6ecef,
+      size: 0.16,
+      transparent: true,
+      opacity: 0.8
+    })
+  );
+}
+
+function formatClock(totalSeconds) {
+  const safe = Math.max(0, Math.floor(totalSeconds || 0));
+  const hours = Math.floor(safe / 3600);
+  const minutes = Math.floor((safe % 3600) / 60);
+  const seconds = safe % 60;
+
+  if (hours > 0) {
+    return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+  }
+
+  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+}
+
+function formatLapTime(seconds) {
+  if (!seconds && seconds !== 0) {
+    return "-";
+  }
+
+  const minutes = Math.floor(seconds / 60);
+  const remainder = (seconds % 60).toFixed(3).padStart(6, "0");
+  return `${minutes}:${remainder}`;
+}
+
+function formatLongDateTime(isoValue) {
+  if (!isoValue) {
+    return "-";
+  }
+  return new Date(isoValue).toLocaleString(undefined, {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit"
+  });
+}
+
+function formatShortDateTime(isoValue) {
+  if (!isoValue) {
+    return "-";
+  }
+  return new Date(isoValue).toLocaleTimeString(undefined, {
+    hour: "2-digit",
+    minute: "2-digit"
+  });
+}
+
+function roundRect(ctx, x, y, width, height, radius) {
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.arcTo(x + width, y, x + width, y + height, radius);
+  ctx.arcTo(x + width, y + height, x, y + height, radius);
+  ctx.arcTo(x, y + height, x, y, radius);
+  ctx.arcTo(x, y, x + width, y, radius);
+  ctx.closePath();
+}
+
+function clampValue(value, min, max) {
+  return Math.min(max, Math.max(min, value));
+}
+
+function lerpValue(start, end, alpha) {
+  return start + (end - start) * alpha;
+}
+
+function hexToRgba(hex, alpha) {
+  const value = hex.replace("#", "");
+  const normalized = value.length === 3 ? value.split("").map((part) => part + part).join("") : value;
+  const intValue = Number.parseInt(normalized, 16);
+  const red = (intValue >> 16) & 255;
+  const green = (intValue >> 8) & 255;
+  const blue = intValue & 255;
+  return `rgba(${red}, ${green}, ${blue}, ${alpha})`;
+}

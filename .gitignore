@@ -1,0 +1,7 @@
+__pycache__/
+.fastf1-cache/
+.session-cache/
+.cache/
+.matplotlib/
+.venv/
+node_modules/

@@ -1,0 +1,561 @@
+from __future__ import annotations
+
+import json
+import mimetypes
+import os
+from dataclasses import dataclass
+from datetime import date, datetime
+from http import HTTPStatus
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+ROOT = Path(__file__).resolve().parent
+os.environ.setdefault("MPLCONFIGDIR", str(ROOT / ".matplotlib"))
+os.environ.setdefault("XDG_CACHE_HOME", str(ROOT / ".cache"))
+
+try:
+    import fastf1
+    import fastf1.plotting
+    import pandas as pd
+except ModuleNotFoundError:
+    fastf1 = None
+    pd = None
+
+FASTF1_CACHE_DIR = ROOT / ".fastf1-cache"
+SESSION_CACHE_DIR = ROOT / ".session-cache"
+PROCESSING_VERSION = 1
+MAX_TRACK_POINTS = 900
+POSITION_BUCKET_MS = 1500
+
+mimetypes.add_type("application/javascript", ".js")
+
+
+@dataclass(frozen=True)
+class SessionRef:
+    year: int
+    round_number: int
+    event_name: str
+    official_event_name: str
+    location: str
+    country: str
+    session_name: str
+    session_date: str
+    telemetry_available: bool
+
+
+def ensure_fastf1_cache() -> None:
+    if not fastf1:
+        return
+    Path(os.environ["MPLCONFIGDIR"]).mkdir(exist_ok=True)
+    Path(os.environ["XDG_CACHE_HOME"]).mkdir(exist_ok=True)
+    FASTF1_CACHE_DIR.mkdir(exist_ok=True)
+    SESSION_CACHE_DIR.mkdir(exist_ok=True)
+    fastf1.Cache.enable_cache(str(FASTF1_CACHE_DIR))
+
+
+def parse_iso_day(raw_value: str | None) -> date:
+    if not raw_value:
+        raise ValueError("Missing required query parameter: date")
+    return date.fromisoformat(raw_value)
+
+
+def serialize_datetime(value: Any) -> str | None:
+    if value is None:
+        return None
+    if pd is not None and pd.isna(value):
+        return None
+    if hasattr(value, "to_pydatetime"):
+        value = value.to_pydatetime()
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return str(value)
+
+
+def session_cache_path(year: int, round_number: int, session_name: str) -> Path:
+    safe_name = "".join(ch.lower() if ch.isalnum() else "-" for ch in session_name).strip("-")
+    return SESSION_CACHE_DIR / f"{year}-{round_number:02d}-{safe_name}.json"
+
+
+def load_processed_session(year: int, round_number: int, session_name: str) -> dict[str, Any] | None:
+    cache_path = session_cache_path(year, round_number, session_name)
+    if not cache_path.exists():
+        return None
+
+    try:
+        payload = json.loads(cache_path.read_text())
+    except json.JSONDecodeError:
+        return None
+
+    if payload.get("processingVersion") != PROCESSING_VERSION:
+        return None
+    return payload
+
+
+def save_processed_session(year: int, round_number: int, session_name: str, payload: dict[str, Any]) -> None:
+    SESSION_CACHE_DIR.mkdir(exist_ok=True)
+    cache_path = session_cache_path(year, round_number, session_name)
+    cache_path.write_text(json.dumps(payload, separators=(",", ":")))
+
+
+def iter_sessions_for_day(query_day: date) -> list[SessionRef]:
+    if not fastf1 or pd is None:
+        raise RuntimeError("FastF1 is not installed")
+
+    ensure_fastf1_cache()
+    schedule = fastf1.get_event_schedule(query_day.year, include_testing=False)
+    sessions: list[SessionRef] = []
+
+    for _, event in schedule.iterrows():
+        telemetry_available = bool(event.get("F1ApiSupport", False)) and query_day.year >= 2018
+        round_number = int(event["RoundNumber"])
+        event_name = str(event["EventName"])
+        official_event_name = str(event.get("OfficialEventName") or event_name)
+        location = str(event.get("Location") or "")
+        country = str(event.get("Country") or "")
+
+        for session_index in range(1, 6):
+            session_name = event.get(f"Session{session_index}")
+            session_date = event.get(f"Session{session_index}Date")
+
+            if not session_name or pd.isna(session_date):
+                continue
+
+            session_day = pd.Timestamp(session_date).date()
+            if session_day != query_day:
+                continue
+
+            sessions.append(
+                SessionRef(
+                    year=query_day.year,
+                    round_number=round_number,
+                    event_name=event_name,
+                    official_event_name=official_event_name,
+                    location=location,
+                    country=country,
+                    session_name=str(session_name),
+                    session_date=serialize_datetime(session_date) or query_day.isoformat(),
+                    telemetry_available=telemetry_available,
+                )
+            )
+
+    sessions.sort(key=lambda item: item.session_date)
+    return sessions
+
+
+def find_nearby_sessions(query_day: date) -> list[dict[str, Any]]:
+    if not fastf1 or pd is None:
+        return []
+
+    ensure_fastf1_cache()
+    schedule = fastf1.get_event_schedule(query_day.year, include_testing=False)
+    candidates: list[tuple[int, date, dict[str, Any]]] = []
+
+    for _, event in schedule.iterrows():
+        for session_index in range(1, 6):
+            session_name = event.get(f"Session{session_index}")
+            session_date = event.get(f"Session{session_index}Date")
+            if not session_name or pd.isna(session_date):
+                continue
+
+            day_value = pd.Timestamp(session_date).date()
+            delta = abs((day_value - query_day).days)
+            if delta == 0 or delta > 14:
+                continue
+
+            candidates.append(
+                (
+                    delta,
+                    day_value,
+                    {
+                        "date": day_value.isoformat(),
+                        "eventName": str(event["EventName"]),
+                        "sessionName": str(session_name),
+                    },
+                )
+            )
+
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    nearby: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for _, _, payload in candidates:
+        key = (payload["date"], payload["sessionName"])
+        if key in seen:
+            continue
+        nearby.append(payload)
+        seen.add(key)
+        if len(nearby) == 4:
+            break
+    return nearby
+
+
+def iter_recent_sessions(query_day: date, limit: int = 16, years_back: int = 2) -> list[SessionRef]:
+    if not fastf1 or pd is None:
+        raise RuntimeError("FastF1 is not installed")
+
+    ensure_fastf1_cache()
+    collected: list[tuple[Any, SessionRef]] = []
+    earliest_year = max(2018, query_day.year - years_back)
+
+    for year in range(query_day.year, earliest_year - 1, -1):
+        schedule = fastf1.get_event_schedule(year, include_testing=False)
+
+        for _, event in schedule.iterrows():
+            telemetry_available = bool(event.get("F1ApiSupport", False)) and year >= 2018
+            round_number = int(event["RoundNumber"])
+            event_name = str(event["EventName"])
+            official_event_name = str(event.get("OfficialEventName") or event_name)
+            location = str(event.get("Location") or "")
+            country = str(event.get("Country") or "")
+
+            for session_index in range(1, 6):
+                session_name = event.get(f"Session{session_index}")
+                session_date = event.get(f"Session{session_index}Date")
+
+                if not session_name or pd.isna(session_date):
+                    continue
+
+                timestamp = pd.Timestamp(session_date)
+                if timestamp.date() > query_day:
+                    continue
+
+                collected.append(
+                    (
+                        timestamp.tz_convert("UTC") if timestamp.tzinfo else timestamp.tz_localize("UTC"),
+                        SessionRef(
+                            year=year,
+                            round_number=round_number,
+                            event_name=event_name,
+                            official_event_name=official_event_name,
+                            location=location,
+                            country=country,
+                            session_name=str(session_name),
+                            session_date=serialize_datetime(timestamp) or query_day.isoformat(),
+                            telemetry_available=telemetry_available,
+                        ),
+                    )
+                )
+
+    collected.sort(key=lambda item: item[0], reverse=True)
+    return [session for _, session in collected[:limit]]
+
+
+def pick_track_reference(session: Any) -> list[list[float]]:
+    if pd is None:
+        return []
+
+    try:
+        fastest_lap = session.laps.pick_fastest()
+    except Exception:
+        fastest_lap = None
+
+    position_frame = None
+
+    if fastest_lap is not None:
+        try:
+            position_frame = fastest_lap.get_pos_data()
+        except Exception:
+            position_frame = None
+
+    if position_frame is None or position_frame.empty:
+        for driver_number in session.drivers:
+            candidate = session.pos_data.get(driver_number)
+            if candidate is not None and not candidate.empty:
+                position_frame = candidate
+                break
+
+    if position_frame is None or position_frame.empty:
+        return []
+
+    track = (
+        position_frame.loc[:, ["X", "Y", "Z"]]
+        .dropna()
+        .astype(float)
+    )
+
+    if track.empty:
+        return []
+
+    if len(track) > MAX_TRACK_POINTS:
+        step = max(1, len(track) // MAX_TRACK_POINTS)
+        track = track.iloc[::step]
+
+    return [
+        [round(row.X / 10.0, 3), round(row.Y / 10.0, 3), round(row.Z / 10.0, 3)]
+        for row in track.itertuples()
+    ]
+
+
+def color_for_driver(driver_result: Any, session: Any) -> str:
+    abbreviation = str(driver_result.get("Abbreviation") or driver_result.get("BroadcastName") or "")
+    if not abbreviation:
+        return "#e7edf8"
+
+    try:
+        return fastf1.plotting.get_driver_color(abbreviation, session, colormap="official")
+    except Exception:
+        return "#e7edf8"
+
+
+def build_driver_positions(position_frame: Any) -> list[list[float | int]]:
+    frame = (
+        position_frame.loc[:, ["SessionTime", "X", "Y", "Z", "Status"]]
+        .dropna(subset=["SessionTime", "X", "Y", "Z"])
+        .copy()
+    )
+
+    if frame.empty:
+        return []
+
+    frame["bucket"] = (
+        (frame["SessionTime"].dt.total_seconds() * 1000).round().astype("int64") // POSITION_BUCKET_MS
+    ) * POSITION_BUCKET_MS
+    frame["onTrack"] = (frame["Status"] == "OnTrack").astype("int64")
+
+    aggregated = (
+        frame.groupby("bucket", sort=True, as_index=False)
+        .agg({"X": "mean", "Y": "mean", "Z": "mean", "onTrack": "max"})
+    )
+
+    return [
+        [
+            round(float(row.bucket) / 1000.0, 3),
+            round(float(row.X) / 10.0, 3),
+            round(float(row.Y) / 10.0, 3),
+            round(float(row.Z) / 10.0, 3),
+            int(row.onTrack),
+        ]
+        for row in aggregated.itertuples()
+    ]
+
+
+def build_session_payload(year: int, round_number: int, session_name: str) -> dict[str, Any]:
+    if not fastf1 or pd is None:
+        raise RuntimeError("FastF1 is not installed. Install requirements first.")
+    if year < 2018:
+        raise ValueError("Position telemetry is only available for sessions from 2018 onwards.")
+
+    cached = load_processed_session(year, round_number, session_name)
+    if cached is not None:
+        return cached
+
+    ensure_fastf1_cache()
+    session = fastf1.get_session(year, round_number, session_name)
+    session.load(laps=True, telemetry=True, weather=False, messages=False)
+
+    if not session.f1_api_support:
+        raise ValueError("FastF1 does not provide position telemetry for this session.")
+
+    try:
+        driver_numbers = list(session.drivers)
+        position_data = session.pos_data
+    except Exception as exc:
+        raise ValueError("FastF1 has not published usable position telemetry for this session yet.") from exc
+
+    drivers_payload: list[dict[str, Any]] = []
+    max_time = 0.0
+
+    for driver_number in driver_numbers:
+        position_frame = position_data.get(driver_number)
+        if position_frame is None or position_frame.empty:
+            continue
+
+        samples = build_driver_positions(position_frame)
+        if not samples:
+            continue
+
+        driver_result = session.get_driver(driver_number)
+        color = color_for_driver(driver_result, session)
+        full_name = str(driver_result.get("FullName") or driver_result.get("BroadcastName") or driver_result.get("Abbreviation") or driver_number)
+
+        drivers_payload.append(
+            {
+                "number": str(driver_number),
+                "abbreviation": str(driver_result.get("Abbreviation") or driver_number),
+                "name": full_name,
+                "broadcastName": str(driver_result.get("BroadcastName") or full_name),
+                "team": str(driver_result.get("TeamName") or "Unknown"),
+                "color": color,
+                "positions": samples,
+            }
+        )
+
+        max_time = max(max_time, samples[-1][0])
+
+    if not drivers_payload:
+        raise ValueError("No position samples were returned for this session.")
+
+    try:
+        fastest_lap = session.laps.pick_fastest()
+    except Exception:
+        fastest_lap = None
+
+    fastest_driver = None
+    fastest_seconds = None
+    if fastest_lap is not None:
+        fastest_driver = str(fastest_lap.get("Driver") or "")
+        lap_time = fastest_lap.get("LapTime")
+        if lap_time is not None and not pd.isna(lap_time):
+            fastest_seconds = round(float(lap_time.total_seconds()), 3)
+
+    payload = {
+        "processingVersion": PROCESSING_VERSION,
+        "year": year,
+        "roundNumber": round_number,
+        "eventName": str(session.event["EventName"]),
+        "officialEventName": str(session.event.get("OfficialEventName") or session.event["EventName"]),
+        "location": str(session.event.get("Location") or ""),
+        "country": str(session.event.get("Country") or ""),
+        "sessionName": session.name,
+        "sessionDate": serialize_datetime(session.date),
+        "durationSeconds": round(max_time, 3),
+        "track": pick_track_reference(session),
+        "drivers": drivers_payload,
+        "summary": {
+            "driverCount": len(drivers_payload),
+            "lapCount": int(len(session.laps)) if session.laps is not None else 0,
+            "fastestLapDriver": fastest_driver,
+            "fastestLapSeconds": fastest_seconds,
+        },
+    }
+
+    save_processed_session(year, round_number, session_name, payload)
+    return payload
+
+
+class AppHandler(SimpleHTTPRequestHandler):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, directory=str(ROOT), **kwargs)
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+
+        if parsed.path == "/api/day":
+            self.handle_day_request(parsed.query)
+            return
+
+        if parsed.path == "/api/session":
+            self.handle_session_request(parsed.query)
+            return
+
+        if parsed.path == "/api/recent":
+            self.handle_recent_request(parsed.query)
+            return
+
+        super().do_GET()
+
+    def log_message(self, format: str, *args: Any) -> None:
+        print(f"{self.log_date_time_string()} {format % args}")
+
+    def end_headers(self) -> None:
+        self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
+    def send_json(self, payload: dict[str, Any], status: HTTPStatus = HTTPStatus.OK) -> None:
+        encoded = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(encoded)))
+        self.end_headers()
+        self.wfile.write(encoded)
+
+    def handle_day_request(self, query: str) -> None:
+        params = parse_qs(query)
+
+        try:
+            query_day = parse_iso_day(params.get("date", [None])[0])
+        except ValueError as exc:
+            self.send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            return
+
+        try:
+            sessions = iter_sessions_for_day(query_day)
+        except Exception as exc:
+            self.send_json(
+                {
+                    "error": str(exc),
+                    "hint": "Install FastF1 and start this app with `.venv/bin/python server.py`.",
+                },
+                status=HTTPStatus.SERVICE_UNAVAILABLE,
+            )
+            return
+
+        self.send_json(
+            {
+                "date": query_day.isoformat(),
+                "sessions": [session.__dict__ for session in sessions],
+                "nearby": [] if sessions else find_nearby_sessions(query_day),
+            }
+        )
+
+    def handle_session_request(self, query: str) -> None:
+        params = parse_qs(query)
+
+        try:
+            year = int(params.get("year", [""])[0])
+            round_number = int(params.get("round", [""])[0])
+            session_name = params.get("session", [""])[0]
+            if not session_name:
+                raise ValueError("Missing required query parameter: session")
+        except ValueError as exc:
+            self.send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            return
+
+        try:
+            payload = build_session_payload(year, round_number, session_name)
+        except ValueError as exc:
+            self.send_json({"error": str(exc)}, status=HTTPStatus.UNPROCESSABLE_ENTITY)
+            return
+        except Exception as exc:
+            self.send_json(
+                {
+                    "error": str(exc),
+                    "hint": "If FastF1 is installed, the first load can take a while because the session is downloaded and parsed.",
+                },
+                status=HTTPStatus.INTERNAL_SERVER_ERROR,
+            )
+            return
+
+        self.send_json(payload)
+
+    def handle_recent_request(self, query: str) -> None:
+        params = parse_qs(query)
+
+        try:
+            query_day = parse_iso_day(params.get("date", [None])[0])
+            limit = int(params.get("limit", ["16"])[0])
+        except ValueError as exc:
+            self.send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            return
+
+        try:
+            sessions = iter_recent_sessions(query_day, limit=max(1, min(limit, 40)))
+        except Exception as exc:
+            self.send_json(
+                {
+                    "error": str(exc),
+                    "hint": "Install FastF1 and start this app with `.venv/bin/python server.py`.",
+                },
+                status=HTTPStatus.SERVICE_UNAVAILABLE,
+            )
+            return
+
+        self.send_json(
+            {
+                "date": query_day.isoformat(),
+                "sessions": [session.__dict__ for session in sessions],
+            }
+        )
+
+
+def main() -> None:
+    ensure_fastf1_cache()
+    port = 8000
+    server = ThreadingHTTPServer(("127.0.0.1", port), AppHandler)
+    print(f"Serving FastF1 track viewer at http://127.0.0.1:{port}")
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

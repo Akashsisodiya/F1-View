@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>FastF1 3D Track Viewer</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script type="importmap">
+      {
+        "imports": {
+          "three": "/node_modules/three/build/three.module.js",
+          "three/addons/": "/node_modules/three/examples/jsm/"
+        }
+      }
+    </script>
+  </head>
+  <body>
+    <div id="app">
+      <header class="masthead panel">
+        <div>
+          <p class="eyebrow">FastF1 telemetry viewer</p>
+          <h1>3D cars-on-track playback by race-weekend day</h1>
+        </div>
+        <p class="intro">
+          Pick a calendar day from an F1 weekend. The app loads every session scheduled on that day, then animates each
+          car as a live dot around the track in 3D.
+        </p>
+      </header>
+
+      <aside class="sidebar">
+        <section class="panel controls-panel">
+          <p class="eyebrow">Session lookup</p>
+          <form id="day-form" class="controls-grid">
+            <label class="field">
+              <span>Day</span>
+              <input id="day-input" type="date" required />
+            </label>
+            <button id="load-day-button" class="action action-primary" type="button">Load day</button>
+          </form>
+
+          <label class="field">
+            <span>Sessions on that day</span>
+            <select id="session-select" disabled>
+              <option value="">Choose a day first</option>
+            </select>
+          </label>
+
+          <div id="status-banner" class="status-banner">Select a race-weekend date to start.</div>
+        </section>
+
+        <section class="panel facts-panel">
+          <div class="fact-card">
+            <p class="fact-label">Event</p>
+            <h2 id="event-value">No session loaded</h2>
+            <p id="location-value" class="fact-detail">Circuit information appears here.</p>
+          </div>
+          <div class="fact-card">
+            <p class="fact-label">Session</p>
+            <h2 id="session-value">-</h2>
+            <p id="session-date-value" class="fact-detail">Choose a date and session.</p>
+          </div>
+          <div class="fact-card">
+            <p class="fact-label">Fastest lap</p>
+            <h2 id="fastest-value">-</h2>
+            <p id="lap-count-value" class="fact-detail">Lap summary loads with telemetry.</p>
+          </div>
+        </section>
+
+        <section class="panel driver-panel">
+          <p class="eyebrow">Selected car</p>
+          <div class="driver-chip">
+            <span id="driver-color" class="driver-color"></span>
+            <div>
+              <h2 id="driver-title">No car selected</h2>
+              <p id="driver-subtitle">Click a moving dot in the 3D view to pin a driver.</p>
+            </div>
+          </div>
+
+          <dl class="driver-stats">
+            <div>
+              <dt>Team</dt>
+              <dd id="driver-team">-</dd>
+            </div>
+            <div>
+              <dt>Number</dt>
+              <dd id="driver-number">-</dd>
+            </div>
+            <div>
+              <dt>Track state</dt>
+              <dd id="driver-state">-</dd>
+            </div>
+            <div>
+              <dt>Session clock</dt>
+              <dd id="driver-clock">00:00</dd>
+            </div>
+          </dl>
+        </section>
+      </aside>
+
+      <main class="stage panel">
+        <div class="stage-topbar">
+          <div class="stage-headline">
+            <p class="eyebrow">Playback</p>
+            <h2 id="stage-title">Waiting for telemetry</h2>
+          </div>
+          <div class="stage-actions">
+            <button id="play-toggle" class="action" type="button" disabled>Pause</button>
+            <label class="compact-field">
+              <span>Speed</span>
+              <select id="speed-select">
+                <option value="20">20x</option>
+                <option value="40">40x</option>
+                <option value="80" selected>80x</option>
+                <option value="120">120x</option>
+              </select>
+            </label>
+            <div class="clock-box">
+              <span id="playback-clock">00:00</span>
+              <span class="clock-separator">/</span>
+              <span id="playback-total">00:00</span>
+            </div>
+          </div>
+        </div>
+
+        <div id="scene-wrap">
+          <canvas id="scene"></canvas>
+          <div class="scene-overlay">
+            <span id="overlay-pill" class="overlay-pill">No session loaded</span>
+            <p id="overlay-text" class="overlay-text">The track and car dots appear here after telemetry loads.</p>
+          </div>
+        </div>
+
+        <div class="timeline-row">
+          <input id="timeline" type="range" min="0" max="1" step="0.01" value="0" disabled />
+          <span id="timeline-label">00:00 / 00:00</span>
+        </div>
+
+        <div class="legend">
+          <span><i class="legend-dot car-dot"></i> Cars are rendered as colored dots from FastF1 position telemetry.</span>
+          <span><i class="legend-dot track-dot"></i> Track ribbon is reconstructed from lap position samples.</span>
+        </div>
+      </main>
+    </div>
+
+    <script type="module" src="/main.js"></script>
+  </body>
+</html>

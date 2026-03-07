@@ -1,0 +1,8 @@
+{
+  "name": "fastf1-track-viewer",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "three": "0.161.0"
+  }
+}
