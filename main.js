@@ -135,7 +135,7 @@ function shouldLoadRecentInstead(result, isExplicit) {
   if (result.ok || result.cancelled) {
     return false;
   }
-  return Boolean(result.noSessions) || (!isExplicit && !isConnectionError(result.error));
+  return Boolean(result.noSessions) || (!isExplicit && !affectsEverySession(result.error));
 }
 
 async function initializeScene() {
@@ -353,8 +353,9 @@ async function fetchSession(session, { isCurrent, onProgress }) {
   return null;
 }
 
-function isConnectionError(error) {
-  return Boolean(error?.isServerLost) || error?.httpStatus === 502;
+// A lost connection (502) or a missing F1 sign-in (401) is not about one session.
+function affectsEverySession(error) {
+  return Boolean(error?.isServerLost) || [401, 502].includes(error?.httpStatus);
 }
 
 async function loadDay(dayValue, { preferredSessionName = null, updateUrl = true } = {}) {
@@ -665,7 +666,7 @@ async function loadRecentFallback(failedDate) {
       }
 
       // Older sessions would fail the same way, so leave this error on screen.
-      if (isConnectionError(result.error)) {
+      if (affectsEverySession(result.error)) {
         return;
       }
     }

@@ -5,6 +5,7 @@ import logging
 import mimetypes
 import os
 import re
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -43,6 +44,11 @@ DOWNLOAD_TIMEOUT_SECONDS = (15, 30)
 LOAD_POLL_SECONDS = 2.0
 # How long a failure is kept for a client that has not collected it yet.
 FAILED_LOAD_TTL_SECONDS = 30.0
+
+SIGN_IN_MESSAGE = (
+    "F1 returned no telemetry, and FastF1 is not signed in to an F1 account. Most seasons need an F1 TV "
+    "subscription. Sign in with `.venv/bin/python -m fastf1 auth f1tv --authenticate`, then try again."
+)
 
 mimetypes.add_type("application/javascript", ".js")
 
@@ -86,6 +92,10 @@ class DownloadError(RuntimeError):
     """The telemetry could not be downloaded, as opposed to not existing."""
 
 
+class SignInRequiredError(RuntimeError):
+    """FastF1 has no F1 account to download with, and got no telemetry without one."""
+
+
 class SessionLoad:
     """One background load of a session, shared by every request that asks for it."""
 
@@ -121,13 +131,17 @@ class LoadLogHandler(logging.Handler):
         self.load = load
         self.thread_id = threading.get_ident()
         self.last_exception: BaseException | None = None
+        self.sign_in_failed = False
 
     def emit(self, record: logging.LogRecord) -> None:
         if record.thread != self.thread_id:
             return
         if record.exc_info:
             self.last_exception = record.exc_info[1]
-        match = self.STAGE_PATTERN.match(record.getMessage())
+        message = record.getMessage()
+        if message.startswith("Failed to authenticate with Formula 1 account"):
+            self.sign_in_failed = True
+        match = self.STAGE_PATTERN.match(message)
         if match:
             self.load.stage = f"{self.STAGE_VERBS[match[1]]} {match[2]}"
 
@@ -547,6 +561,8 @@ def build_session_payload(
             if isinstance(reason, requests.Timeout) or "timed out" in str(reason):
                 raise DownloadError("The F1 telemetry service stopped responding during the download.") from exc
             raise DownloadError("Could not connect to the F1 telemetry service to download this session.") from exc
+        if log_handler.sign_in_failed:
+            raise SignInRequiredError(SIGN_IN_MESSAGE) from exc
         raise ValueError("FastF1 has not published usable position telemetry for this session yet.") from exc
 
     drivers_payload: list[dict[str, Any]] = []
@@ -585,6 +601,8 @@ def build_session_payload(
 
         max_time = max(max_time, samples[-1][0])
 
+    if not drivers_payload and log_handler.sign_in_failed:
+        raise SignInRequiredError(SIGN_IN_MESSAGE)
     if not drivers_payload:
         raise ValueError("No position samples were returned for this session.")
 
@@ -720,6 +738,8 @@ class AppHandler(SimpleHTTPRequestHandler):
         discard_session_load(key, load)
         if isinstance(load.error, ValueError):
             status = HTTPStatus.UNPROCESSABLE_ENTITY
+        elif isinstance(load.error, SignInRequiredError):
+            status = HTTPStatus.UNAUTHORIZED
         elif isinstance(load.error, DownloadError):
             status = HTTPStatus.BAD_GATEWAY
         else:
@@ -759,6 +779,9 @@ class AppHandler(SimpleHTTPRequestHandler):
 def main() -> None:
     ensure_fastf1_cache()
     install_download_timeout()
+    # In a terminal, FastF1 would stop a download to ask for an F1 login, where nobody
+    # looking at the page would see it. Without a terminal it carries on signed out.
+    sys.stdin = open(os.devnull)
     port = 8000
     server = ThreadingHTTPServer(("127.0.0.1", port), AppHandler)
     print(f"Serving FastF1 track viewer at http://127.0.0.1:{port}")
