@@ -17,10 +17,11 @@ A small Python server (`server.py`) fetches the data with
 - Python 3.11 or newer
 - Node.js with npm (only to download Three.js; there is no build step)
 - An internet connection
-- **A Formula 1 account with an F1 TV subscription.** Since October 2026,
-  Formula 1 only serves its timing archive to
-  [signed-in subscribers](https://github.com/theOehrly/Fast-F1/issues/978).
-  Without one you can still browse the calendar, but most sessions will not load.
+- **For most seasons, a Formula 1 account with an F1 TV subscription.** Since
+  October 2026, Formula 1 only serves its timing archive to signed-in subscribers.
+  Without a sign-in, FastF1 falls back to its own public copy, which was
+  [reported in October 2026](https://github.com/theOehrly/Fast-F1/issues/978) to
+  hold only 2021 and 2022. The race calendar works either way.
 
 ## Install
 
@@ -37,7 +38,7 @@ On Windows, use `py -m venv .venv` to create the environment, and
 
 ## Run
 
-1. Sign in to Formula 1. FastF1 asks for your email and password, and stores the
+1. If you have an F1 TV subscription, sign in. FastF1 asks for your email and password, and stores the
    resulting access token on your computer. Repeat this step when it expires.
 
    ```sh
@@ -50,8 +51,13 @@ On Windows, use `py -m venv .venv` to create the environment, and
    .venv/bin/python server.py
    ```
 
+   If you skipped step 1, add `< /dev/null` to the end of that command (`< NUL` in
+   the Windows Command Prompt).
+   Otherwise FastF1 stops at every download to ask for your account in the
+   terminal, and the page waits.
+
 3. Open <http://127.0.0.1:8000>, pick a race-weekend day and press **Load day**.
-   You can also link to a day: <http://127.0.0.1:8000/?date=2024-03-02>.
+   You can also link to a day: <http://127.0.0.1:8000/?date=2021-12-12>.
 
 Press Ctrl+C in the terminal to stop.
 
@@ -75,8 +81,8 @@ saved on your computer.
 | What you see | What to do |
 | --- | --- |
 | "FastF1 is not installed" | Start the server with `.venv/bin/python server.py`, not plain `python`. |
-| "Telemetry … is not ready yet", "no usable position samples" or "has not published usable position telemetry" | Most often you are not signed in; repeat step 1. The session may also be too recent. |
-| The terminal asks for an "F1 account email" | FastF1 needs you to sign in. Stop the server and do step 1. |
+| "Telemetry … is not ready yet", "no usable position samples" or "has not published usable position telemetry" | Most often you are not signed in, or your sign-in expired; repeat step 1. Without a subscription, try a day in 2021 or 2022. The session may also be too recent. |
+| The terminal asks for an "F1 account email" | You are not signed in. Stop the server, then do step 1 or add `< /dev/null` as in step 2. |
 | The page loads but the 3D view does not | Run `npm ci`, then reload. |
 | "Address already in use" | Another program, or another copy of this one, is using port 8000. |
 
