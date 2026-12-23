@@ -21,6 +21,7 @@ const elements = {
   loadDayButton: document.querySelector("#load-day-button"),
   sessionSelect: document.querySelector("#session-select"),
   statusBanner: document.querySelector("#status-banner"),
+  retryButton: document.querySelector("#retry-button"),
   eventValue: document.querySelector("#event-value"),
   locationValue: document.querySelector("#location-value"),
   sessionValue: document.querySelector("#session-value"),
@@ -66,13 +67,16 @@ const state = {
   trackTransform: null,
   selectableMeshes: [],
   pointerInsideScene: false,
-  pointerDown: null
+  pointerDown: null,
+  loadId: 0,
+  overlayShowsLoad: false
 };
 
 const RECENT_FALLBACK_LIMIT = 18;
 // Building the track and drawing it for the first time can stall for a while. Those frames
 // must not advance playback, or a fast speed would skip well past the session start.
 const SETUP_FRAMES = 2;
+const MAX_FAILED_POLLS = 3;
 
 elements.canvas.addEventListener("pointerdown", onScenePointerDown);
 elements.canvas.addEventListener("pointerup", onScenePointerUp);
@@ -89,6 +93,9 @@ elements.sessionSelect.addEventListener("change", () => {
   if (elements.sessionSelect.value !== "") {
     loadSession(Number(elements.sessionSelect.value));
   }
+});
+elements.retryButton.addEventListener("click", () => {
+  loadSession(Number(elements.sessionSelect.value));
 });
 elements.playToggle.addEventListener("click", () => {
   state.isPlaying = !state.isPlaying;
@@ -117,14 +124,22 @@ init();
 animate();
 
 async function init() {
-  const initialDate = getInitialDate();
+  const { date: initialDate, isExplicit } = getInitialDate();
   elements.dayInput.value = initialDate;
   const sceneInitPromise = initializeScene();
-  const loaded = await loadDay(initialDate);
-  if (!loaded) {
+  const result = await loadDay(initialDate, { updateUrl: false });
+  if (shouldLoadRecentInstead(result, isExplicit)) {
     await loadRecentFallback(initialDate);
   }
   await sceneInitPromise;
+}
+
+// Only replace a day the user did not choose, or one that has no sessions at all.
+function shouldLoadRecentInstead(result, isExplicit) {
+  if (result.ok || result.cancelled) {
+    return false;
+  }
+  return Boolean(result.noSessions) || (!isExplicit && !affectsEverySession(result.error));
 }
 
 async function initializeScene() {
@@ -224,8 +239,10 @@ async function initializeScene() {
       buildTrack(state.data);
       renderCars();
     } else {
-      elements.overlayPill.textContent = "3D ready";
-      elements.overlayText.textContent = "The track and car dots appear here after telemetry loads.";
+      if (!state.overlayShowsLoad) {
+        elements.overlayPill.textContent = "3D ready";
+        elements.overlayText.textContent = "The track and car dots appear here after telemetry loads.";
+      }
       renderer.render(scene, camera);
     }
 
@@ -264,13 +281,19 @@ function getInitialDate() {
   const params = new URLSearchParams(window.location.search);
   const dateFromUrl = params.get("date");
   if (dateFromUrl) {
-    return dateFromUrl;
+    return { date: dateFromUrl, isExplicit: true };
   }
 
   const today = new Date();
   const offset = today.getTimezoneOffset();
   const localDate = new Date(today.getTime() - offset * 60_000);
-  return localDate.toISOString().slice(0, 10);
+  return { date: localDate.toISOString().slice(0, 10), isExplicit: false };
+}
+
+function setUrlDate(dayValue) {
+  const nextUrl = new URL(window.location.href);
+  nextUrl.searchParams.set("date", dayValue);
+  window.history.replaceState({}, "", nextUrl);
 }
 
 async function fetchJson(url, { timeoutMs = 15000 } = {}) {
@@ -282,12 +305,14 @@ async function fetchJson(url, { timeoutMs = 15000 } = {}) {
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) {
       const message = payload.error || `Request failed: ${response.status}`;
-      throw new Error(message);
+      const error = new Error(message);
+      error.httpStatus = response.status;
+      throw error;
     }
     return payload;
   } catch (error) {
     if (error.name === "AbortError") {
-      throw new Error("The session request timed out before FastF1 returned telemetry");
+      throw new Error("The local server did not answer in time");
     }
     throw error;
   } finally {
@@ -295,23 +320,72 @@ async function fetchJson(url, { timeoutMs = 15000 } = {}) {
   }
 }
 
-async function loadDay(dayValue, { preferredSessionName = null } = {}) {
-  if (!dayValue) {
-    return false;
+// The server answers "loading" until the session is ready, so there is no limit on the
+// total wait. Stalled downloads are ended by the server, which then reports an error.
+async function fetchSession(session, { isCurrent, onProgress }) {
+  const query = new URLSearchParams({
+    year: session.year,
+    round: session.round_number,
+    session: session.session_name
+  });
+  let failedPolls = 0;
+
+  while (isCurrent()) {
+    try {
+      const payload = await fetchJson(`/api/session?${query}`, { timeoutMs: 30000 });
+      failedPolls = 0;
+      if (payload.status !== "loading") {
+        return payload;
+      }
+      if (isCurrent()) {
+        onProgress(payload);
+      }
+    } catch (error) {
+      if (error.httpStatus) {
+        throw error;
+      }
+      failedPolls += 1;
+      if (failedPolls >= MAX_FAILED_POLLS) {
+        const lostError = new Error("Lost contact with the local server. Check that server.py is still running.");
+        lostError.isServerLost = true;
+        throw lostError;
+      }
+      await new Promise((resolve) => window.setTimeout(resolve, 1000));
+    }
   }
+
+  return null;
+}
+
+// A lost connection (502) or a missing F1 sign-in (401) is not about one session.
+function affectsEverySession(error) {
+  return Boolean(error?.isServerLost) || [401, 502].includes(error?.httpStatus);
+}
+
+async function loadDay(dayValue, { preferredSessionName = null, updateUrl = true } = {}) {
+  if (!dayValue) {
+    return { ok: false, error: new Error("No day selected.") };
+  }
+
+  const loadId = ++state.loadId;
 
   elements.loadDayButton.disabled = true;
   elements.sessionSelect.disabled = true;
   setStatus("Loading sessions scheduled on that day...");
 
-  const nextUrl = new URL(window.location.href);
-  nextUrl.searchParams.set("date", dayValue);
-  window.history.replaceState({}, "", nextUrl);
+  if (updateUrl) {
+    setUrlDate(dayValue);
+  }
+
+  let sessionIndex = 0;
 
   try {
     const payload = await fetchJson(`/api/day?date=${encodeURIComponent(dayValue)}`, {
       timeoutMs: 15000
     });
+    if (loadId !== state.loadId) {
+      return { ok: false, cancelled: true };
+    }
     state.sessions = payload.sessions || [];
     populateSessionSelect(state.sessions);
 
@@ -326,56 +400,31 @@ async function loadDay(dayValue, { preferredSessionName = null } = {}) {
           : `No F1 sessions were scheduled on ${dayValue}.`,
         "error"
       );
-      return false;
+      return { ok: false, noSessions: true };
     }
 
-    setStatus(`Found ${state.sessions.length} session${state.sessions.length > 1 ? "s" : ""} on ${dayValue}.`, "success");
-    const preferredIndex = preferredSessionName
-      ? Math.max(0, state.sessions.findIndex((session) => session.session_name === preferredSessionName))
-      : 0;
-    const result = await tryLoadAvailableSession(preferredIndex);
-
-    if (result.ok) {
-      return true;
+    if (preferredSessionName) {
+      sessionIndex = Math.max(
+        0,
+        state.sessions.findIndex((session) => session.session_name === preferredSessionName)
+      );
     }
-
-    if (!state.data) {
-      clearSessionState();
-    }
-    setStatus(formatSessionLoadError(result.error, dayValue), "error");
-    return false;
+    elements.sessionSelect.value = String(sessionIndex);
   } catch (error) {
+    if (loadId !== state.loadId) {
+      return { ok: false, cancelled: true };
+    }
     clearSessionState();
     setStatus(`${error.message}. Start the backend with FastF1 installed.`, "error");
-    return false;
+    return { ok: false, error };
   } finally {
-    elements.loadDayButton.disabled = false;
-    elements.sessionSelect.disabled = state.sessions.length === 0;
-  }
-}
-
-async function tryLoadAvailableSession(preferredIndex = 0) {
-  const indices = state.sessions.map((_, index) => index);
-  if (preferredIndex >= 0 && preferredIndex < indices.length) {
-    indices.splice(preferredIndex, 1);
-    indices.unshift(preferredIndex);
-  }
-
-  let lastError = null;
-
-  for (const index of indices) {
-    elements.sessionSelect.value = String(index);
-    const result = await loadSession(index, { silentError: true });
-    if (result.ok) {
-      return result;
+    if (loadId === state.loadId) {
+      elements.loadDayButton.disabled = false;
+      elements.sessionSelect.disabled = state.sessions.length === 0;
     }
-    lastError = result.error;
   }
 
-  return {
-    ok: false,
-    error: lastError || new Error("No session on this day returned usable position telemetry.")
-  };
+  return loadSession(sessionIndex);
 }
 
 function populateSessionSelect(sessions) {
@@ -404,30 +453,37 @@ function formatSessionOption(session) {
   return `${session.session_name} • ${session.event_name} • ${localTime}`;
 }
 
-async function loadSession(sessionIndex, { silentError = false } = {}) {
+async function loadSession(sessionIndex) {
   const session = state.sessions[sessionIndex];
   if (!session) {
     return { ok: false, error: new Error("Session not found.") };
   }
 
+  // A newer load, of this or another session, makes this one stop.
+  const loadId = ++state.loadId;
+  const isCurrent = () => loadId === state.loadId;
+  const label = `${session.event_name} ${session.session_name}`;
+
+  clearSessionState();
+  state.overlayShowsLoad = true;
+
   if (!session.telemetry_available) {
     const error = new Error("FastF1 does not expose position telemetry for this session.");
-    if (!silentError) {
-      setStatus(error.message, "error");
-    }
+    showSessionLoadError(session, error, { canRetry: false });
     return { ok: false, error };
   }
 
-  elements.sessionSelect.disabled = true;
-  elements.playToggle.disabled = true;
-  elements.timeline.disabled = true;
-  setStatus(`Loading telemetry for ${session.event_name} ${session.session_name}...`);
+  elements.stageTitle.textContent = `Loading ${session.session_name}`;
+  showSessionProgress(label, { stage: "Starting", elapsedSeconds: 0 });
 
   try {
-    const payload = await fetchJson(
-      `/api/session?year=${encodeURIComponent(session.year)}&round=${encodeURIComponent(session.round_number)}&session=${encodeURIComponent(session.session_name)}`,
-      { timeoutMs: 30000 }
-    );
+    const payload = await fetchSession(session, {
+      isCurrent,
+      onProgress: (progress) => showSessionProgress(label, progress)
+    });
+    if (!isCurrent()) {
+      return { ok: false, cancelled: true };
+    }
 
     state.sessionMeta = session;
     state.data = payload;
@@ -461,19 +517,41 @@ async function loadSession(sessionIndex, { silentError = false } = {}) {
     setStatus(`Telemetry loaded for ${payload.eventName} ${payload.sessionName}.${startHint}`, "success");
     return { ok: true, payload };
   } catch (error) {
-    if (!silentError) {
-      setStatus(formatSessionLoadError(error, session.session_date?.slice(0, 10)), "error");
+    if (!isCurrent()) {
+      return { ok: false, cancelled: true };
     }
+    clearSessionState();
+    state.overlayShowsLoad = true;
+    showSessionLoadError(session, error);
     return { ok: false, error };
   } finally {
-    elements.sessionSelect.disabled = state.sessions.length === 0;
-    elements.playToggle.disabled = !state.data;
-    elements.timeline.disabled = !state.data;
-    syncPlaybackUi();
+    if (isCurrent()) {
+      syncPlaybackUi();
+    }
   }
 }
 
+function showSessionProgress(label, { stage, elapsedSeconds }) {
+  const progress = `${stage}... ${formatClock(elapsedSeconds)} elapsed.`;
+  setStatus(
+    `Loading ${label}. ${progress} The first load of a session can take several minutes; later loads are quick.`,
+    "loading"
+  );
+  elements.overlayPill.textContent = "Loading telemetry";
+  elements.overlayText.textContent = `${label}: ${progress}`;
+}
+
+function showSessionLoadError(session, error, { canRetry = true } = {}) {
+  const message = `Could not load ${session.event_name} ${session.session_name}. ${formatSessionLoadError(error)}`;
+  setStatus(message, "error");
+  elements.retryButton.hidden = !canRetry;
+  elements.stageTitle.textContent = `${session.session_name} did not load`;
+  elements.overlayPill.textContent = "Load failed";
+  elements.overlayText.textContent = message;
+}
+
 function clearSessionState() {
+  state.overlayShowsLoad = false;
   state.sessionMeta = null;
   state.data = null;
   state.playbackTime = 0;
@@ -544,6 +622,10 @@ function syncPlaybackUi() {
 function setStatus(message, tone = "default") {
   elements.statusBanner.textContent = message;
   elements.statusBanner.className = "status-banner";
+  elements.retryButton.hidden = true;
+  if (tone === "loading") {
+    elements.statusBanner.classList.add("is-loading");
+  }
   if (tone === "error") {
     elements.statusBanner.classList.add("is-error");
   }
@@ -553,6 +635,7 @@ function setStatus(message, tone = "default") {
 }
 
 async function loadRecentFallback(failedDate) {
+  const loadId = ++state.loadId;
   const searchDate = shiftIsoDate(failedDate, -1);
   setStatus(`Telemetry for ${failedDate} is not ready yet. Looking for the most recent completed session...`);
 
@@ -561,6 +644,9 @@ async function loadRecentFallback(failedDate) {
       `/api/recent?date=${encodeURIComponent(searchDate)}&limit=${RECENT_FALLBACK_LIMIT}`,
       { timeoutMs: 15000 }
     );
+    if (loadId !== state.loadId) {
+      return;
+    }
 
     for (const session of payload.sessions || []) {
       if (!session.telemetry_available) {
@@ -570,16 +656,27 @@ async function loadRecentFallback(failedDate) {
       const sessionDay = session.session_date.slice(0, 10);
       elements.dayInput.value = sessionDay;
 
-      const loaded = await loadDay(sessionDay, {
-        preferredSessionName: session.session_name
+      const result = await loadDay(sessionDay, {
+        preferredSessionName: session.session_name,
+        updateUrl: false
       });
 
-      if (loaded) {
+      if (result.cancelled) {
+        return;
+      }
+
+      if (result.ok) {
+        setUrlDate(sessionDay);
         setStatus(
           `Telemetry for ${failedDate} is not ready yet. Loaded the most recent available session instead: ${session.event_name} ${session.session_name} on ${sessionDay}.`,
           "success"
         );
-        return true;
+        return;
+      }
+
+      // Older sessions would fail the same way, so leave this error on screen.
+      if (affectsEverySession(result.error)) {
+        return;
       }
     }
 
@@ -588,29 +685,20 @@ async function loadRecentFallback(failedDate) {
       `Telemetry for ${failedDate} is not ready yet, and no recent completed session could be loaded automatically.`,
       "error"
     );
-    return false;
   } catch (error) {
+    if (loadId !== state.loadId) {
+      return;
+    }
     elements.dayInput.value = failedDate;
     setStatus(`${error.message}.`, "error");
-    return false;
   }
 }
 
-function formatSessionLoadError(error, dayValue = null) {
+function formatSessionLoadError(error) {
   const message = error?.message || String(error);
-
-  if (message.includes("not been loaded yet")) {
-    return dayValue
-      ? `FastF1 has not published usable position telemetry for ${dayValue} yet. Try an earlier completed session or wait a bit longer.`
-      : "FastF1 has not published usable position telemetry for this session yet. Try an earlier completed session or wait a bit longer.";
-  }
 
   if (message.includes("No position samples")) {
     return "FastF1 returned the session, but no usable position samples were available for the cars.";
-  }
-
-  if (message.includes("timed out")) {
-    return "FastF1 took too long to return telemetry for this session. Try an older completed session.";
   }
 
   return message;

@@ -206,6 +206,28 @@ input:disabled {
   background: rgba(127, 240, 164, 0.1);
 }
 
+.status-banner.is-loading::after {
+  content: "";
+  display: block;
+  height: 4px;
+  margin-top: 10px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent) 0 0 / 40% 100% no-repeat
+    rgba(255, 255, 255, 0.08);
+  animation: loading-sweep 1.4s ease-in-out infinite alternate;
+}
+
+@keyframes loading-sweep {
+  to {
+    background-position: 100% 0;
+  }
+}
+
+.retry-button {
+  width: 100%;
+  margin-top: 10px;
+}
+
 .facts-panel {
   display: grid;
   gap: 12px;
