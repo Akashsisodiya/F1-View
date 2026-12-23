@@ -4,7 +4,7 @@ import json
 import mimetypes
 import os
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -74,6 +74,17 @@ def serialize_datetime(value: Any) -> str | None:
     return str(value)
 
 
+def serialize_utc_datetime(value: Any) -> str | None:
+    """Serialize a UTC datetime, adding the offset FastF1 leaves off so browsers don't read it as local time."""
+    serialized = serialize_datetime(value)
+    if serialized is None:
+        return None
+    parsed = datetime.fromisoformat(serialized)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.isoformat()
+
+
 def session_cache_path(year: int, round_number: int, session_name: str) -> Path:
     safe_name = "".join(ch.lower() if ch.isalnum() else "-" for ch in session_name).strip("-")
     return SESSION_CACHE_DIR / f"{year}-{round_number:02d}-{safe_name}.json"
@@ -91,6 +102,8 @@ def load_processed_session(year: int, round_number: int, session_name: str) -> d
 
     if payload.get("processingVersion") != PROCESSING_VERSION:
         return None
+    # Sessions cached before the UTC offset was included still hold a bare timestamp.
+    payload["sessionDate"] = serialize_utc_datetime(payload.get("sessionDate"))
     return payload
 
 
@@ -482,7 +495,7 @@ def build_session_payload(year: int, round_number: int, session_name: str) -> di
         "location": str(session.event.get("Location") or ""),
         "country": str(session.event.get("Country") or ""),
         "sessionName": session.name,
-        "sessionDate": serialize_datetime(session.date),
+        "sessionDate": serialize_utc_datetime(session.date),
         "durationSeconds": round(max_time, 3),
         "track": pick_track_reference(session),
         "drivers": drivers_payload,
