@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import mimetypes
 import os
+import re
+import threading
+import time
 from dataclasses import dataclass
 from datetime import date, datetime
 from http import HTTPStatus
@@ -19,9 +23,11 @@ try:
     import fastf1
     import fastf1.plotting
     import pandas as pd
+    import requests
 except ModuleNotFoundError:
     fastf1 = None
     pd = None
+    requests = None
 
 FASTF1_CACHE_DIR = ROOT / ".fastf1-cache"
 SESSION_CACHE_DIR = ROOT / ".session-cache"
@@ -29,6 +35,14 @@ PROCESSING_VERSION = 3
 MAX_TRACK_POINTS = 900
 POSITION_BUCKET_MS = 1500
 ACTIVE_DISTANCE_THRESHOLD = 5.0
+
+# FastF1 sets no network timeouts, so a stalled download would never fail. The read
+# timeout is the longest silence allowed between bytes, not a limit on the whole download.
+DOWNLOAD_TIMEOUT_SECONDS = (15, 30)
+# How long one /api/session request waits before answering "still loading".
+LOAD_POLL_SECONDS = 2.0
+# How long a failure is kept for a client that has not collected it yet.
+FAILED_LOAD_TTL_SECONDS = 30.0
 
 mimetypes.add_type("application/javascript", ".js")
 
@@ -54,6 +68,103 @@ def ensure_fastf1_cache() -> None:
     FASTF1_CACHE_DIR.mkdir(exist_ok=True)
     SESSION_CACHE_DIR.mkdir(exist_ok=True)
     fastf1.Cache.enable_cache(str(FASTF1_CACHE_DIR))
+
+
+def install_download_timeout() -> None:
+    if not fastf1:
+        return
+    original_get = fastf1.Cache.requests_get
+
+    def requests_get_with_timeout(url: Any, **kwargs: Any) -> Any:
+        kwargs.setdefault("timeout", DOWNLOAD_TIMEOUT_SECONDS)
+        return original_get(url, **kwargs)
+
+    fastf1.Cache.requests_get = staticmethod(requests_get_with_timeout)
+
+
+class DownloadError(RuntimeError):
+    """The telemetry could not be downloaded, as opposed to not existing."""
+
+
+class SessionLoad:
+    """One background load of a session, shared by every request that asks for it."""
+
+    def __init__(self) -> None:
+        self.started_at = time.monotonic()
+        self.finished_at: float | None = None
+        self.stage = "Starting"
+        self.payload: dict[str, Any] | None = None
+        self.error: Exception | None = None
+        self.done = threading.Event()
+
+    @property
+    def elapsed_seconds(self) -> int:
+        return int(time.monotonic() - self.started_at)
+
+    @property
+    def is_stale(self) -> bool:
+        return self.finished_at is not None and time.monotonic() - self.finished_at > FAILED_LOAD_TTL_SECONDS
+
+
+class LoadLogHandler(logging.Handler):
+    """Follows FastF1's log for one load.
+
+    FastF1 reports progress only through its log, and it logs download errors
+    instead of raising them.
+    """
+
+    STAGE_PATTERN = re.compile(r"^(Fetching|Parsing|Processing) (.+?)\.\.\.$")
+    STAGE_VERBS = {"Fetching": "Downloading", "Parsing": "Reading", "Processing": "Processing"}
+
+    def __init__(self, load: SessionLoad) -> None:
+        super().__init__(logging.DEBUG)
+        self.load = load
+        self.thread_id = threading.get_ident()
+        self.last_exception: BaseException | None = None
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.thread != self.thread_id:
+            return
+        if record.exc_info:
+            self.last_exception = record.exc_info[1]
+        match = self.STAGE_PATTERN.match(record.getMessage())
+        if match:
+            self.load.stage = f"{self.STAGE_VERBS[match[1]]} {match[2]}"
+
+
+session_loads: dict[tuple[int, int, str], SessionLoad] = {}
+session_loads_lock = threading.Lock()
+
+
+def run_session_load(key: tuple[int, int, str], load: SessionLoad) -> None:
+    try:
+        load.payload = build_session_payload(*key, load=load)
+    except Exception as exc:
+        load.error = exc
+    finally:
+        load.finished_at = time.monotonic()
+        # A finished session is served from the disk cache from now on. A failure stays
+        # until a client has collected it.
+        if load.payload is not None:
+            with session_loads_lock:
+                session_loads.pop(key, None)
+        load.done.set()
+
+
+def get_or_start_session_load(key: tuple[int, int, str]) -> SessionLoad:
+    with session_loads_lock:
+        load = session_loads.get(key)
+        if load is None or load.is_stale:
+            load = SessionLoad()
+            session_loads[key] = load
+            threading.Thread(target=run_session_load, args=(key, load), daemon=True).start()
+        return load
+
+
+def discard_session_load(key: tuple[int, int, str], load: SessionLoad) -> None:
+    with session_loads_lock:
+        if session_loads.get(key) is load:
+            del session_loads[key]
 
 
 def parse_iso_day(raw_value: str | None) -> date:
@@ -397,7 +508,9 @@ def build_driver_telemetry(car_frame: Any) -> list[list[float | int]]:
     ]
 
 
-def build_session_payload(year: int, round_number: int, session_name: str) -> dict[str, Any]:
+def build_session_payload(
+    year: int, round_number: int, session_name: str, load: SessionLoad
+) -> dict[str, Any]:
     if not fastf1 or pd is None:
         raise RuntimeError("FastF1 is not installed. Install requirements first.")
     if year < 2018:
@@ -409,7 +522,15 @@ def build_session_payload(year: int, round_number: int, session_name: str) -> di
 
     ensure_fastf1_cache()
     session = fastf1.get_session(year, round_number, session_name)
-    session.load(laps=True, telemetry=True, weather=False, messages=False)
+
+    log_handler = LoadLogHandler(load)
+    fastf1_logger = logging.getLogger("fastf1")
+    fastf1_logger.addHandler(log_handler)
+    try:
+        session.load(laps=True, telemetry=True, weather=False, messages=False)
+    finally:
+        fastf1_logger.removeHandler(log_handler)
+    load.stage = "Building the replay"
 
     if not session.f1_api_support:
         raise ValueError("FastF1 does not provide position telemetry for this session.")
@@ -419,6 +540,13 @@ def build_session_payload(year: int, round_number: int, session_name: str) -> di
         position_data = session.pos_data
         car_data = session.car_data
     except Exception as exc:
+        # Telemetry is the last thing FastF1 loads, so the last logged error is the reason.
+        reason = log_handler.last_exception
+        if isinstance(reason, requests.RequestException):
+            # requests reports a timeout in the middle of a download as a ConnectionError.
+            if isinstance(reason, requests.Timeout) or "timed out" in str(reason):
+                raise DownloadError("The F1 telemetry service stopped responding during the download.") from exc
+            raise DownloadError("Could not connect to the F1 telemetry service to download this session.") from exc
         raise ValueError("FastF1 has not published usable position telemetry for this session yet.") from exc
 
     drivers_payload: list[dict[str, Any]] = []
@@ -576,22 +704,27 @@ class AppHandler(SimpleHTTPRequestHandler):
             self.send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
             return
 
-        try:
-            payload = build_session_payload(year, round_number, session_name)
-        except ValueError as exc:
-            self.send_json({"error": str(exc)}, status=HTTPStatus.UNPROCESSABLE_ENTITY)
-            return
-        except Exception as exc:
+        key = (year, round_number, session_name)
+        load = get_or_start_session_load(key)
+        if not load.done.wait(LOAD_POLL_SECONDS):
             self.send_json(
-                {
-                    "error": str(exc),
-                    "hint": "If FastF1 is installed, the first load can take a while because the session is downloaded and parsed.",
-                },
-                status=HTTPStatus.INTERNAL_SERVER_ERROR,
+                {"status": "loading", "stage": load.stage, "elapsedSeconds": load.elapsed_seconds},
+                status=HTTPStatus.ACCEPTED,
             )
             return
 
-        self.send_json(payload)
+        if load.payload is not None:
+            self.send_json(load.payload)
+            return
+
+        discard_session_load(key, load)
+        if isinstance(load.error, ValueError):
+            status = HTTPStatus.UNPROCESSABLE_ENTITY
+        elif isinstance(load.error, DownloadError):
+            status = HTTPStatus.BAD_GATEWAY
+        else:
+            status = HTTPStatus.INTERNAL_SERVER_ERROR
+        self.send_json({"error": str(load.error) or type(load.error).__name__}, status=status)
 
     def handle_recent_request(self, query: str) -> None:
         params = parse_qs(query)
@@ -625,6 +758,7 @@ class AppHandler(SimpleHTTPRequestHandler):
 
 def main() -> None:
     ensure_fastf1_cache()
+    install_download_timeout()
     port = 8000
     server = ThreadingHTTPServer(("127.0.0.1", port), AppHandler)
     print(f"Serving FastF1 track viewer at http://127.0.0.1:{port}")
