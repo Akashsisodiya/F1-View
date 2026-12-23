@@ -25,7 +25,7 @@ except ModuleNotFoundError:
 
 FASTF1_CACHE_DIR = ROOT / ".fastf1-cache"
 SESSION_CACHE_DIR = ROOT / ".session-cache"
-PROCESSING_VERSION = 3
+PROCESSING_VERSION = 4
 MAX_TRACK_POINTS = 900
 POSITION_BUCKET_MS = 1500
 ACTIVE_DISTANCE_THRESHOLD = 5.0
@@ -397,6 +397,26 @@ def build_driver_telemetry(car_frame: Any) -> list[list[float | int]]:
     ]
 
 
+def session_start_seconds(session: Any, duration: float) -> float:
+    """Return when the session went live, in seconds from the start of the data feed.
+
+    The feed begins well before the session does. Falls back to 0 (the start of the feed)
+    when the session status data is missing.
+    """
+    try:
+        start_time = session.session_start_time
+    except Exception:
+        return 0.0
+
+    if start_time is None or pd.isna(start_time):
+        return 0.0
+
+    start_seconds = pd.Timedelta(start_time).total_seconds()
+    if not 0 <= start_seconds < duration:
+        return 0.0
+    return round(start_seconds, 3)
+
+
 def build_session_payload(year: int, round_number: int, session_name: str) -> dict[str, Any]:
     if not fastf1 or pd is None:
         raise RuntimeError("FastF1 is not installed. Install requirements first.")
@@ -484,6 +504,7 @@ def build_session_payload(year: int, round_number: int, session_name: str) -> di
         "sessionName": session.name,
         "sessionDate": serialize_datetime(session.date),
         "durationSeconds": round(max_time, 3),
+        "sessionStartSeconds": session_start_seconds(session, max_time),
         "track": pick_track_reference(session),
         "drivers": drivers_payload,
         "summary": {

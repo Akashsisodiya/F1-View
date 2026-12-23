@@ -58,6 +58,7 @@ const state = {
   driverVisuals: new Map(),
   playbackTime: 0,
   playbackSpeed: Number(elements.speedSelect.value),
+  setupFramesLeft: 0,
   isPlaying: false,
   isScrubbing: false,
   hoveredDriverNumber: null,
@@ -69,6 +70,9 @@ const state = {
 };
 
 const RECENT_FALLBACK_LIMIT = 18;
+// Building the track and drawing it for the first time can stall for a while. Those frames
+// must not advance playback, or a fast speed would skip well past the session start.
+const SETUP_FRAMES = 2;
 
 elements.canvas.addEventListener("pointerdown", onScenePointerDown);
 elements.canvas.addEventListener("pointerup", onScenePointerUp);
@@ -427,7 +431,8 @@ async function loadSession(sessionIndex, { silentError = false } = {}) {
 
     state.sessionMeta = session;
     state.data = payload;
-    state.playbackTime = 0;
+    state.playbackTime = payload.sessionStartSeconds;
+    state.setupFramesLeft = SETUP_FRAMES;
     state.isPlaying = true;
 
     buildTrack(payload);
@@ -449,7 +454,11 @@ async function loadSession(sessionIndex, { silentError = false } = {}) {
     state.hoveredDriverNumber = null;
     state.pinnedDriverNumber = null;
     resetDriverPanel();
-    setStatus(`Telemetry loaded for ${payload.eventName} ${payload.sessionName}.`, "success");
+    const startHint =
+      payload.sessionStartSeconds > 0
+        ? " Playback opens at the session start. Drag the timeline back to see earlier footage."
+        : "";
+    setStatus(`Telemetry loaded for ${payload.eventName} ${payload.sessionName}.${startHint}`, "success");
     return { ok: true, payload };
   } catch (error) {
     if (!silentError) {
@@ -1400,9 +1409,15 @@ function animate() {
   }
 
   if (state.data && state.isPlaying && !state.isScrubbing) {
-    state.playbackTime += delta * state.playbackSpeed;
+    if (state.setupFramesLeft > 0) {
+      if (sceneReady) {
+        state.setupFramesLeft -= 1;
+      }
+    } else {
+      state.playbackTime += delta * state.playbackSpeed;
+    }
     if (state.playbackTime > state.data.durationSeconds) {
-      state.playbackTime = 0;
+      state.playbackTime = state.data.sessionStartSeconds;
     }
     elements.timeline.value = String(state.playbackTime);
     renderCars();
