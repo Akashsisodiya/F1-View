@@ -11,7 +11,6 @@ import json
 import tempfile
 import threading
 import unittest
-from datetime import date
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -34,6 +33,7 @@ class OfflineTestCase(unittest.TestCase):
         for patcher in (
             cls.internet.install(),
             mock.patch.object(server, "FASTF1_CACHE_DIR", Path(folder.name) / "fastf1"),
+            mock.patch.object(server, "RACE_SEASONS", (YEAR,)),
             mock.patch.object(server, "SESSION_CACHE_DIR", Path(folder.name) / "sessions"),
             # Not a terminal, so FastF1 never stops to ask for an F1 TV login.
             mock.patch("sys.stdin", io.StringIO()),
@@ -43,55 +43,36 @@ class OfflineTestCase(unittest.TestCase):
         fastf1.set_log_level("CRITICAL")
 
 
-class SessionLookupTests(OfflineTestCase):
-    def test_finds_the_sessions_of_a_day_in_order(self) -> None:
-        sessions = server.iter_sessions_for_day(date(2024, 3, 2))
-
-        self.assertEqual([item.session_name for item in sessions], ["Practice 3", "Qualifying"])
-        qualifying = sessions[1]
-        self.assertEqual((qualifying.year, qualifying.round_number), (2024, 1))
-        self.assertEqual(qualifying.event_name, "Example Grand Prix")
-        self.assertEqual(qualifying.location, "Testville")
-        self.assertEqual(qualifying.country, "Exampleland")
-        self.assertEqual(qualifying.session_date, "2024-03-02T19:00:00+03:00")
-        self.assertIs(qualifying.telemetry_available, True)
-
-    def test_reports_when_an_event_has_no_telemetry(self) -> None:
-        (race,) = server.iter_sessions_for_day(date(2024, 3, 10))
-        self.assertIs(race.telemetry_available, False)
-
-    def test_leaves_out_testing(self) -> None:
-        self.assertEqual(server.iter_sessions_for_day(date(2024, 2, 21)), [])
-
-    def test_suggests_the_nearest_days_for_an_empty_day(self) -> None:
-        nearby = server.find_nearby_sessions(date(2024, 3, 5))
-
+class RaceListTests(OfflineTestCase):
+    def test_lists_only_races_with_telemetry(self) -> None:
+        # Leaves out testing, every other session, and round 2, which has no telemetry.
         self.assertEqual(
-            [(item["date"], item["sessionName"]) for item in nearby],
-            [
-                ("2024-03-03", "Race"),
-                ("2024-03-02", "Practice 3"),
-                ("2024-03-02", "Qualifying"),
-                ("2024-03-01", "Practice 1"),
-            ],
+            server.list_races(),
+            [{"year": YEAR, "round": 1, "eventName": "Example Grand Prix", "isSaved": False}],
         )
 
-    def test_recent_sessions_are_newest_first_and_never_in_the_future(self) -> None:
-        recent = server.iter_recent_sessions(date(2024, 3, 3), limit=3, years_back=0)
-        self.assertEqual([item.session_name for item in recent], ["Race", "Qualifying", "Practice 3"])
+    def test_leaves_out_races_that_have_not_started(self) -> None:
+        before_the_race = pd.Timestamp("2024-03-03T11:59:00Z")
+        with mock.patch.object(pd.Timestamp, "now", return_value=before_the_race):
+            self.assertEqual(server.list_races(), [])
+
+    def test_marks_a_race_that_is_saved(self) -> None:
+        server.save_processed_session(YEAR, 1, "Race", {})
+        self.addCleanup(server.session_cache_path(YEAR, 1, "Race").unlink)
+        self.assertIs(server.list_races()[0]["isSaved"], True)
 
 
 class SessionPayloadTests(OfflineTestCase):
     @classmethod
     def setUpClass(cls) -> None:
         super().setUpClass()
-        cls.payload = server.build_session_payload(YEAR, 1, "Race")
+        cls.payload = server.build_session_payload(YEAR, 1, "Race", server.SessionLoad())
         cls.drivers = {driver["abbreviation"]: driver for driver in cls.payload["drivers"]}
 
     def test_describes_the_session(self) -> None:
         self.assertEqual(self.payload["eventName"], "Example Grand Prix")
         self.assertEqual(self.payload["sessionName"], "Race")
-        self.assertEqual(self.payload["sessionDate"], "2024-03-03T12:00:00")
+        self.assertEqual(self.payload["sessionDate"], "2024-03-03T12:00:00+00:00")
         self.assertEqual(self.payload["durationSeconds"], 129.0)
         self.assertEqual(
             self.payload["summary"],
@@ -134,7 +115,7 @@ class SessionPayloadTests(OfflineTestCase):
 
     def test_second_load_comes_from_the_saved_copy(self) -> None:
         with mock.patch.object(fastf1, "get_session", side_effect=AssertionError("downloaded again")):
-            again = server.build_session_payload(YEAR, 1, "Race")
+            again = server.build_session_payload(YEAR, 1, "Race", server.SessionLoad())
         self.assertEqual(again, json.loads(json.dumps(self.payload)))
 
     def test_saved_copy_from_an_older_version_is_ignored(self) -> None:
@@ -143,16 +124,16 @@ class SessionPayloadTests(OfflineTestCase):
 
     def test_years_before_2018_are_refused(self) -> None:
         with self.assertRaisesRegex(ValueError, "2018 onwards"):
-            server.build_session_payload(2017, 1, "Race")
+            server.build_session_payload(2017, 1, "Race", server.SessionLoad())
 
 
 class MissingTelemetryTests(OfflineTestCase):
-    def test_session_without_telemetry_is_a_clear_error(self) -> None:
+    def test_session_without_telemetry_asks_for_a_sign_in(self) -> None:
         for page in list(self.internet.pages):
             if page.endswith(".jsonStream"):
                 del self.internet.pages[page]
-        with self.assertRaisesRegex(ValueError, "position"):
-            server.build_session_payload(YEAR, 1, "Race")
+        with self.assertRaisesRegex(server.SignInRequiredError, "not signed in"):
+            server.build_session_payload(YEAR, 1, "Race", server.SessionLoad())
 
 
 class DataShapingTests(unittest.TestCase):
@@ -194,19 +175,22 @@ class HttpTests(OfflineTestCase):
         response = connection.getresponse()
         return response.status, json.loads(response.read())
 
-    def test_day(self) -> None:
-        status, body = self.get("/api/day?date=2024-03-03")
+    def test_races(self) -> None:
+        status, body = self.get("/api/races")
         self.assertEqual(status, 200)
-        self.assertEqual([item["session_name"] for item in body["sessions"]], ["Race"])
-        self.assertEqual(body["nearby"], [])
+        self.assertEqual([race["eventName"] for race in body["races"]], ["Example Grand Prix"])
 
     def test_session(self) -> None:
-        status, body = self.get(f"/api/session?year={YEAR}&round=1&session=Race")
+        path = f"/api/session?year={YEAR}&round=1&session=Race"
+        status, body = self.get(path)
+        while status == 202:
+            self.assertEqual(body["status"], "loading")
+            status, body = self.get(path)
         self.assertEqual(status, 200)
         self.assertEqual(len(body["drivers"]), 2)
 
     def test_bad_requests(self) -> None:
-        for path in ("/api/day", "/api/day?date=tomorrow", "/api/session?year=2024&round=1", "/api/recent?date="):
+        for path in ("/api/session?year=2024&round=1", "/api/session?round=1&session=Race"):
             with self.subTest(path):
                 status, body = self.get(path)
                 self.assertEqual(status, 400)
