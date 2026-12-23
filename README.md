@@ -75,7 +75,7 @@ saved on your computer.
 | What you see | What to do |
 | --- | --- |
 | "FastF1 is not installed" | Start the server with `.venv/bin/python server.py`, not plain `python`. |
-| "no usable position samples" or "has not published usable position telemetry" | Most often you are not signed in; repeat step 1. The session may also be too recent. |
+| "Telemetry … is not ready yet", "no usable position samples" or "has not published usable position telemetry" | Most often you are not signed in; repeat step 1. The session may also be too recent. |
 | The terminal asks for an "F1 account email" | FastF1 needs you to sign in. Stop the server and do step 1. |
 | The page loads but the 3D view does not | Run `npm ci`, then reload. |
 | "Address already in use" | Another program, or another copy of this one, is using port 8000. |
