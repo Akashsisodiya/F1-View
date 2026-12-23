@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import mimetypes
 import os
-from dataclasses import dataclass
-from datetime import date, datetime
+import re
+import sys
+import threading
+import time
+from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -19,31 +23,37 @@ try:
     import fastf1
     import fastf1.plotting
     import pandas as pd
+    import requests
 except ModuleNotFoundError:
     fastf1 = None
     pd = None
+    requests = None
 
 FASTF1_CACHE_DIR = ROOT / ".fastf1-cache"
 SESSION_CACHE_DIR = ROOT / ".session-cache"
-PROCESSING_VERSION = 3
+PROCESSING_VERSION = 4
+# The seasons offered in the race list. These two load without an F1 TV sign-in; add
+# others here once you are signed in (2018 is the earliest with position telemetry).
+RACE_SEASONS = (2021, 2022)
+PORT = int(os.environ.get("PORT", "8000"))
 MAX_TRACK_POINTS = 900
 POSITION_BUCKET_MS = 1500
 ACTIVE_DISTANCE_THRESHOLD = 5.0
 
+# FastF1 sets no network timeouts, so a stalled download would never fail. The read
+# timeout is the longest silence allowed between bytes, not a limit on the whole download.
+DOWNLOAD_TIMEOUT_SECONDS = (15, 30)
+# How long one /api/session request waits before answering "still loading".
+LOAD_POLL_SECONDS = 2.0
+# How long a failure is kept for a client that has not collected it yet.
+FAILED_LOAD_TTL_SECONDS = 30.0
+
+SIGN_IN_MESSAGE = (
+    "F1 returned no telemetry, and FastF1 is not signed in to an F1 account. Most seasons need an F1 TV "
+    "subscription. Sign in with `.venv/bin/python -m fastf1 auth f1tv --authenticate`, then try again."
+)
+
 mimetypes.add_type("application/javascript", ".js")
-
-
-@dataclass(frozen=True)
-class SessionRef:
-    year: int
-    round_number: int
-    event_name: str
-    official_event_name: str
-    location: str
-    country: str
-    session_name: str
-    session_date: str
-    telemetry_available: bool
 
 
 def ensure_fastf1_cache() -> None:
@@ -56,10 +66,109 @@ def ensure_fastf1_cache() -> None:
     fastf1.Cache.enable_cache(str(FASTF1_CACHE_DIR))
 
 
-def parse_iso_day(raw_value: str | None) -> date:
-    if not raw_value:
-        raise ValueError("Missing required query parameter: date")
-    return date.fromisoformat(raw_value)
+def install_download_timeout() -> None:
+    if not fastf1:
+        return
+    original_get = fastf1.Cache.requests_get
+
+    def requests_get_with_timeout(url: Any, **kwargs: Any) -> Any:
+        kwargs.setdefault("timeout", DOWNLOAD_TIMEOUT_SECONDS)
+        return original_get(url, **kwargs)
+
+    fastf1.Cache.requests_get = staticmethod(requests_get_with_timeout)
+
+
+class DownloadError(RuntimeError):
+    """The telemetry could not be downloaded, as opposed to not existing."""
+
+
+class SignInRequiredError(RuntimeError):
+    """FastF1 has no F1 account to download with, and got no telemetry without one."""
+
+
+class SessionLoad:
+    """One background load of a session, shared by every request that asks for it."""
+
+    def __init__(self) -> None:
+        self.started_at = time.monotonic()
+        self.finished_at: float | None = None
+        self.stage = "Starting"
+        self.payload: dict[str, Any] | None = None
+        self.error: Exception | None = None
+        self.done = threading.Event()
+
+    @property
+    def elapsed_seconds(self) -> int:
+        return int(time.monotonic() - self.started_at)
+
+    @property
+    def is_stale(self) -> bool:
+        return self.finished_at is not None and time.monotonic() - self.finished_at > FAILED_LOAD_TTL_SECONDS
+
+
+class LoadLogHandler(logging.Handler):
+    """Follows FastF1's log for one load.
+
+    FastF1 reports progress only through its log, and it logs download errors
+    instead of raising them.
+    """
+
+    STAGE_PATTERN = re.compile(r"^(Fetching|Parsing|Processing) (.+?)\.\.\.$")
+    STAGE_VERBS = {"Fetching": "Downloading", "Parsing": "Reading", "Processing": "Processing"}
+
+    def __init__(self, load: SessionLoad) -> None:
+        super().__init__(logging.DEBUG)
+        self.load = load
+        self.thread_id = threading.get_ident()
+        self.last_exception: BaseException | None = None
+        self.sign_in_failed = False
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.thread != self.thread_id:
+            return
+        if record.exc_info:
+            self.last_exception = record.exc_info[1]
+        message = record.getMessage()
+        if message.startswith("Failed to authenticate with Formula 1 account"):
+            self.sign_in_failed = True
+        match = self.STAGE_PATTERN.match(message)
+        if match:
+            self.load.stage = f"{self.STAGE_VERBS[match[1]]} {match[2]}"
+
+
+session_loads: dict[tuple[int, int, str], SessionLoad] = {}
+session_loads_lock = threading.Lock()
+
+
+def run_session_load(key: tuple[int, int, str], load: SessionLoad) -> None:
+    try:
+        load.payload = build_session_payload(*key, load=load)
+    except Exception as exc:
+        load.error = exc
+    finally:
+        load.finished_at = time.monotonic()
+        # A finished session is served from the disk cache from now on. A failure stays
+        # until a client has collected it.
+        if load.payload is not None:
+            with session_loads_lock:
+                session_loads.pop(key, None)
+        load.done.set()
+
+
+def get_or_start_session_load(key: tuple[int, int, str]) -> SessionLoad:
+    with session_loads_lock:
+        load = session_loads.get(key)
+        if load is None or load.is_stale:
+            load = SessionLoad()
+            session_loads[key] = load
+            threading.Thread(target=run_session_load, args=(key, load), daemon=True).start()
+        return load
+
+
+def discard_session_load(key: tuple[int, int, str], load: SessionLoad) -> None:
+    with session_loads_lock:
+        if session_loads.get(key) is load:
+            del session_loads[key]
 
 
 def serialize_datetime(value: Any) -> str | None:
@@ -72,6 +181,17 @@ def serialize_datetime(value: Any) -> str | None:
     if isinstance(value, datetime):
         return value.isoformat()
     return str(value)
+
+
+def serialize_utc_datetime(value: Any) -> str | None:
+    """Serialize a UTC datetime, adding the offset FastF1 leaves off so browsers don't read it as local time."""
+    serialized = serialize_datetime(value)
+    if serialized is None:
+        return None
+    parsed = datetime.fromisoformat(serialized)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.isoformat()
 
 
 def session_cache_path(year: int, round_number: int, session_name: str) -> Path:
@@ -91,6 +211,8 @@ def load_processed_session(year: int, round_number: int, session_name: str) -> d
 
     if payload.get("processingVersion") != PROCESSING_VERSION:
         return None
+    # Sessions cached before the UTC offset was included still hold a bare timestamp.
+    payload["sessionDate"] = serialize_utc_datetime(payload.get("sessionDate"))
     return payload
 
 
@@ -100,146 +222,41 @@ def save_processed_session(year: int, round_number: int, session_name: str, payl
     cache_path.write_text(json.dumps(payload, separators=(",", ":")))
 
 
-def iter_sessions_for_day(query_day: date) -> list[SessionRef]:
+def list_races() -> list[dict[str, Any]]:
+    """Return every Grand Prix in RACE_SEASONS that has telemetry, newest first."""
     if not fastf1 or pd is None:
-        raise RuntimeError("FastF1 is not installed")
+        raise RuntimeError("FastF1 is not installed. Start this app with `.venv/bin/python server.py`.")
 
     ensure_fastf1_cache()
-    schedule = fastf1.get_event_schedule(query_day.year, include_testing=False)
-    sessions: list[SessionRef] = []
+    now = pd.Timestamp.now(tz="UTC").tz_localize(None)
+    races: list[tuple[Any, dict[str, Any]]] = []
 
-    for _, event in schedule.iterrows():
-        telemetry_available = bool(event.get("F1ApiSupport", False)) and query_day.year >= 2018
-        round_number = int(event["RoundNumber"])
-        event_name = str(event["EventName"])
-        official_event_name = str(event.get("OfficialEventName") or event_name)
-        location = str(event.get("Location") or "")
-        country = str(event.get("Country") or "")
-
-        for session_index in range(1, 6):
-            session_name = event.get(f"Session{session_index}")
-            session_date = event.get(f"Session{session_index}Date")
-
-            if not session_name or pd.isna(session_date):
+    for year in RACE_SEASONS:
+        for _, event in fastf1.get_event_schedule(year, include_testing=False).iterrows():
+            if not event["F1ApiSupport"]:
+                continue
+            try:
+                start = event.get_session_date("Race", utc=True)
+            except ValueError:
+                continue
+            if pd.isna(start) or start > now:
                 continue
 
-            session_day = pd.Timestamp(session_date).date()
-            if session_day != query_day:
-                continue
-
-            sessions.append(
-                SessionRef(
-                    year=query_day.year,
-                    round_number=round_number,
-                    event_name=event_name,
-                    official_event_name=official_event_name,
-                    location=location,
-                    country=country,
-                    session_name=str(session_name),
-                    session_date=serialize_datetime(session_date) or query_day.isoformat(),
-                    telemetry_available=telemetry_available,
-                )
-            )
-
-    sessions.sort(key=lambda item: item.session_date)
-    return sessions
-
-
-def find_nearby_sessions(query_day: date) -> list[dict[str, Any]]:
-    if not fastf1 or pd is None:
-        return []
-
-    ensure_fastf1_cache()
-    schedule = fastf1.get_event_schedule(query_day.year, include_testing=False)
-    candidates: list[tuple[int, date, dict[str, Any]]] = []
-
-    for _, event in schedule.iterrows():
-        for session_index in range(1, 6):
-            session_name = event.get(f"Session{session_index}")
-            session_date = event.get(f"Session{session_index}Date")
-            if not session_name or pd.isna(session_date):
-                continue
-
-            day_value = pd.Timestamp(session_date).date()
-            delta = abs((day_value - query_day).days)
-            if delta == 0 or delta > 14:
-                continue
-
-            candidates.append(
+            round_number = int(event["RoundNumber"])
+            races.append(
                 (
-                    delta,
-                    day_value,
+                    start,
                     {
-                        "date": day_value.isoformat(),
+                        "year": year,
+                        "round": round_number,
                         "eventName": str(event["EventName"]),
-                        "sessionName": str(session_name),
+                        "isSaved": session_cache_path(year, round_number, "Race").exists(),
                     },
                 )
             )
 
-    candidates.sort(key=lambda item: (item[0], item[1]))
-    nearby: list[dict[str, Any]] = []
-    seen: set[tuple[str, str]] = set()
-    for _, _, payload in candidates:
-        key = (payload["date"], payload["sessionName"])
-        if key in seen:
-            continue
-        nearby.append(payload)
-        seen.add(key)
-        if len(nearby) == 4:
-            break
-    return nearby
-
-
-def iter_recent_sessions(query_day: date, limit: int = 16, years_back: int = 2) -> list[SessionRef]:
-    if not fastf1 or pd is None:
-        raise RuntimeError("FastF1 is not installed")
-
-    ensure_fastf1_cache()
-    collected: list[tuple[Any, SessionRef]] = []
-    earliest_year = max(2018, query_day.year - years_back)
-
-    for year in range(query_day.year, earliest_year - 1, -1):
-        schedule = fastf1.get_event_schedule(year, include_testing=False)
-
-        for _, event in schedule.iterrows():
-            telemetry_available = bool(event.get("F1ApiSupport", False)) and year >= 2018
-            round_number = int(event["RoundNumber"])
-            event_name = str(event["EventName"])
-            official_event_name = str(event.get("OfficialEventName") or event_name)
-            location = str(event.get("Location") or "")
-            country = str(event.get("Country") or "")
-
-            for session_index in range(1, 6):
-                session_name = event.get(f"Session{session_index}")
-                session_date = event.get(f"Session{session_index}Date")
-
-                if not session_name or pd.isna(session_date):
-                    continue
-
-                timestamp = pd.Timestamp(session_date)
-                if timestamp.date() > query_day:
-                    continue
-
-                collected.append(
-                    (
-                        timestamp.tz_convert("UTC") if timestamp.tzinfo else timestamp.tz_localize("UTC"),
-                        SessionRef(
-                            year=year,
-                            round_number=round_number,
-                            event_name=event_name,
-                            official_event_name=official_event_name,
-                            location=location,
-                            country=country,
-                            session_name=str(session_name),
-                            session_date=serialize_datetime(timestamp) or query_day.isoformat(),
-                            telemetry_available=telemetry_available,
-                        ),
-                    )
-                )
-
-    collected.sort(key=lambda item: item[0], reverse=True)
-    return [session for _, session in collected[:limit]]
+    races.sort(key=lambda item: item[0], reverse=True)
+    return [race for _, race in races]
 
 
 def pick_track_reference(session: Any) -> list[list[float]]:
@@ -397,7 +414,29 @@ def build_driver_telemetry(car_frame: Any) -> list[list[float | int]]:
     ]
 
 
-def build_session_payload(year: int, round_number: int, session_name: str) -> dict[str, Any]:
+def session_start_seconds(session: Any, duration: float) -> float:
+    """Return when the session went live, in seconds from the start of the data feed.
+
+    The feed begins well before the session does. Falls back to 0 (the start of the feed)
+    when the session status data is missing.
+    """
+    try:
+        start_time = session.session_start_time
+    except Exception:
+        return 0.0
+
+    if start_time is None or pd.isna(start_time):
+        return 0.0
+
+    start_seconds = pd.Timedelta(start_time).total_seconds()
+    if not 0 <= start_seconds < duration:
+        return 0.0
+    return round(start_seconds, 3)
+
+
+def build_session_payload(
+    year: int, round_number: int, session_name: str, load: SessionLoad
+) -> dict[str, Any]:
     if not fastf1 or pd is None:
         raise RuntimeError("FastF1 is not installed. Install requirements first.")
     if year < 2018:
@@ -409,7 +448,15 @@ def build_session_payload(year: int, round_number: int, session_name: str) -> di
 
     ensure_fastf1_cache()
     session = fastf1.get_session(year, round_number, session_name)
-    session.load(laps=True, telemetry=True, weather=False, messages=False)
+
+    log_handler = LoadLogHandler(load)
+    fastf1_logger = logging.getLogger("fastf1")
+    fastf1_logger.addHandler(log_handler)
+    try:
+        session.load(laps=True, telemetry=True, weather=False, messages=False)
+    finally:
+        fastf1_logger.removeHandler(log_handler)
+    load.stage = "Building the replay"
 
     if not session.f1_api_support:
         raise ValueError("FastF1 does not provide position telemetry for this session.")
@@ -419,6 +466,15 @@ def build_session_payload(year: int, round_number: int, session_name: str) -> di
         position_data = session.pos_data
         car_data = session.car_data
     except Exception as exc:
+        # Telemetry is the last thing FastF1 loads, so the last logged error is the reason.
+        reason = log_handler.last_exception
+        if isinstance(reason, requests.RequestException):
+            # requests reports a timeout in the middle of a download as a ConnectionError.
+            if isinstance(reason, requests.Timeout) or "timed out" in str(reason):
+                raise DownloadError("The F1 telemetry service stopped responding during the download.") from exc
+            raise DownloadError("Could not connect to the F1 telemetry service to download this session.") from exc
+        if log_handler.sign_in_failed:
+            raise SignInRequiredError(SIGN_IN_MESSAGE) from exc
         raise ValueError("FastF1 has not published usable position telemetry for this session yet.") from exc
 
     drivers_payload: list[dict[str, Any]] = []
@@ -457,6 +513,8 @@ def build_session_payload(year: int, round_number: int, session_name: str) -> di
 
         max_time = max(max_time, samples[-1][0])
 
+    if not drivers_payload and log_handler.sign_in_failed:
+        raise SignInRequiredError(SIGN_IN_MESSAGE)
     if not drivers_payload:
         raise ValueError("No position samples were returned for this session.")
 
@@ -482,8 +540,9 @@ def build_session_payload(year: int, round_number: int, session_name: str) -> di
         "location": str(session.event.get("Location") or ""),
         "country": str(session.event.get("Country") or ""),
         "sessionName": session.name,
-        "sessionDate": serialize_datetime(session.date),
+        "sessionDate": serialize_utc_datetime(session.date),
         "durationSeconds": round(max_time, 3),
+        "sessionStartSeconds": session_start_seconds(session, max_time),
         "track": pick_track_reference(session),
         "drivers": drivers_payload,
         "summary": {
@@ -505,16 +564,12 @@ class AppHandler(SimpleHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
 
-        if parsed.path == "/api/day":
-            self.handle_day_request(parsed.query)
+        if parsed.path == "/api/races":
+            self.handle_races_request()
             return
 
         if parsed.path == "/api/session":
             self.handle_session_request(parsed.query)
-            return
-
-        if parsed.path == "/api/recent":
-            self.handle_recent_request(parsed.query)
             return
 
         super().do_GET()
@@ -527,41 +582,20 @@ class AppHandler(SimpleHTTPRequestHandler):
         super().end_headers()
 
     def send_json(self, payload: dict[str, Any], status: HTTPStatus = HTTPStatus.OK) -> None:
-        encoded = json.dumps(payload).encode("utf-8")
+        encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(encoded)))
         self.end_headers()
         self.wfile.write(encoded)
 
-    def handle_day_request(self, query: str) -> None:
-        params = parse_qs(query)
-
+    def handle_races_request(self) -> None:
         try:
-            query_day = parse_iso_day(params.get("date", [None])[0])
-        except ValueError as exc:
-            self.send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-            return
-
-        try:
-            sessions = iter_sessions_for_day(query_day)
+            races = list_races()
         except Exception as exc:
-            self.send_json(
-                {
-                    "error": str(exc),
-                    "hint": "Install FastF1 and start this app with `.venv/bin/python server.py`.",
-                },
-                status=HTTPStatus.SERVICE_UNAVAILABLE,
-            )
+            self.send_json({"error": str(exc)}, status=HTTPStatus.SERVICE_UNAVAILABLE)
             return
-
-        self.send_json(
-            {
-                "date": query_day.isoformat(),
-                "sessions": [session.__dict__ for session in sessions],
-                "nearby": [] if sessions else find_nearby_sessions(query_day),
-            }
-        )
+        self.send_json({"races": races})
 
     def handle_session_request(self, query: str) -> None:
         params = parse_qs(query)
@@ -576,58 +610,39 @@ class AppHandler(SimpleHTTPRequestHandler):
             self.send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
             return
 
-        try:
-            payload = build_session_payload(year, round_number, session_name)
-        except ValueError as exc:
-            self.send_json({"error": str(exc)}, status=HTTPStatus.UNPROCESSABLE_ENTITY)
-            return
-        except Exception as exc:
+        key = (year, round_number, session_name)
+        load = get_or_start_session_load(key)
+        if not load.done.wait(LOAD_POLL_SECONDS):
             self.send_json(
-                {
-                    "error": str(exc),
-                    "hint": "If FastF1 is installed, the first load can take a while because the session is downloaded and parsed.",
-                },
-                status=HTTPStatus.INTERNAL_SERVER_ERROR,
+                {"status": "loading", "stage": load.stage, "elapsedSeconds": load.elapsed_seconds},
+                status=HTTPStatus.ACCEPTED,
             )
             return
 
-        self.send_json(payload)
-
-    def handle_recent_request(self, query: str) -> None:
-        params = parse_qs(query)
-
-        try:
-            query_day = parse_iso_day(params.get("date", [None])[0])
-            limit = int(params.get("limit", ["16"])[0])
-        except ValueError as exc:
-            self.send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+        if load.payload is not None:
+            self.send_json(load.payload)
             return
 
-        try:
-            sessions = iter_recent_sessions(query_day, limit=max(1, min(limit, 40)))
-        except Exception as exc:
-            self.send_json(
-                {
-                    "error": str(exc),
-                    "hint": "Install FastF1 and start this app with `.venv/bin/python server.py`.",
-                },
-                status=HTTPStatus.SERVICE_UNAVAILABLE,
-            )
-            return
-
-        self.send_json(
-            {
-                "date": query_day.isoformat(),
-                "sessions": [session.__dict__ for session in sessions],
-            }
-        )
+        discard_session_load(key, load)
+        if isinstance(load.error, ValueError):
+            status = HTTPStatus.UNPROCESSABLE_ENTITY
+        elif isinstance(load.error, SignInRequiredError):
+            status = HTTPStatus.UNAUTHORIZED
+        elif isinstance(load.error, DownloadError):
+            status = HTTPStatus.BAD_GATEWAY
+        else:
+            status = HTTPStatus.INTERNAL_SERVER_ERROR
+        self.send_json({"error": str(load.error) or type(load.error).__name__}, status=status)
 
 
 def main() -> None:
     ensure_fastf1_cache()
-    port = 8000
-    server = ThreadingHTTPServer(("127.0.0.1", port), AppHandler)
-    print(f"Serving FastF1 track viewer at http://127.0.0.1:{port}")
+    install_download_timeout()
+    # In a terminal, FastF1 would stop a download to ask for an F1 login, where nobody
+    # looking at the page would see it. Without a terminal it carries on signed out.
+    sys.stdin = open(os.devnull)
+    server = ThreadingHTTPServer(("127.0.0.1", PORT), AppHandler)
+    print(f"Serving FastF1 track viewer at http://127.0.0.1:{PORT}")
     server.serve_forever()
 
 
